@@ -5,6 +5,7 @@
 
 #include "core_controller.hpp"
 #include "github_updater.hpp"
+#include "phon/crash_report.hpp"
 #include "phon/phon_gatt.hpp"
 #include "phon/ufw.hpp"
 #include "ui/desktop_ui.hpp"
@@ -1529,6 +1530,258 @@ bool run_release_readiness_features_test() {
     return true;
 }
 
+// 11. Device Logs: persistent crash first_seen_epoch_s stability, 64-entry cap, disconnect clear & per-entry copy
+bool run_device_logs_first_seen_and_copy_test() {
+    using namespace openhaylou::desktop;
+    const auto temp_cfg = std::filesystem::temp_directory_path() / "openhaylou_desktop_logs_first_seen_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cfg, ec);
+    std::filesystem::create_directories(temp_cfg, ec);
+#if defined(_WIN32)
+    _putenv_s("APPDATA", temp_cfg.string().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", temp_cfg.string().c_str(), 1);
+#endif
+
+    auto make_slot = [](uint32_t bank_base, uint32_t uptime_ms, std::string_view log_msg) {
+        std::array<uint32_t, 16> regs{};
+        regs[15] = 0x00124000u + uptime_ms;
+        return phon::encode_crash_slot(
+            bank_base, uptime_ms, regs, 0x00011111u + uptime_ms, 0x00011120u, 0x10u, log_msg);
+    };
+
+    const auto slot0 = make_slot(phon::kCrashBank1Base, 1234u, "wdt reset slot0");
+    const auto slot1 = make_slot(phon::kCrashBank2Base, 5678u, "assert fail slot1");
+    const auto slot2 = make_slot(phon::kCrashBank1Base, 9999u, "hardfault slot2");
+
+    std::vector<uint8_t> two_slots;
+    two_slots.insert(two_slots.end(), slot0.begin(), slot0.end());
+    two_slots.insert(two_slots.end(), slot1.begin(), slot1.end());
+
+    int64_t ts0 = 0;
+    int64_t ts1 = 0;
+    int64_t ts2 = 0;
+    std::string cap0;
+    std::string cap1;
+    std::string cap2;
+
+    {
+        CoreController c(/*enable_bt_discovery=*/false);
+        c.set_auto_update_checks_enabled(false);
+        c.start(phon::ModelId::S40);
+        c.post_connect_demo_phon();
+        if (!c.wait_idle(10000)) {
+            std::cerr << "FAIL: demo Phon connect timed out in logs test\n";
+            return false;
+        }
+
+        c.post_set_simulated_crash_dump_for_test(two_slots);
+        c.post_fetch_device_logs();
+        if (!c.wait_idle(5000)) {
+            std::cerr << "FAIL: initial fetch_device_logs timed out\n";
+            return false;
+        }
+
+        auto snap1 = c.snapshot();
+        std::vector<DeviceLogEntry> crashes1;
+        for (const auto& e : snap1->device_logs) {
+            if (e.kind == DeviceLogKind::Crash) {
+                crashes1.push_back(e);
+            }
+        }
+        if (crashes1.size() != 2 ||
+            crashes1[0].first_seen_epoch_s <= 0 ||
+            crashes1[1].first_seen_epoch_s <= 0 ||
+            crashes1[0].captured_at.rfind("First seen ", 0) != 0 ||
+            crashes1[1].captured_at.rfind("First seen ", 0) != 0 ||
+            crashes1[0].fingerprint.empty() ||
+            crashes1[0].fingerprint == crashes1[1].fingerprint) {
+            std::cerr << "FAIL: initial crash entries missing valid first_seen_epoch_s or fingerprint\n";
+            return false;
+        }
+        ts0 = crashes1[0].first_seen_epoch_s;
+        ts1 = crashes1[1].first_seen_epoch_s;
+        cap0 = crashes1[0].captured_at;
+        cap1 = crashes1[1].captured_at;
+
+        // Advance wall clock by >1s, add a 3rd crash slot, and refresh: slots 0 & 1 must NOT be overwritten
+        std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+        std::vector<uint8_t> three_slots = two_slots;
+        three_slots.insert(three_slots.end(), slot2.begin(), slot2.end());
+        c.post_set_simulated_crash_dump_for_test(three_slots);
+        c.post_fetch_device_logs();
+        if (!c.wait_idle(5000)) {
+            std::cerr << "FAIL: second fetch_device_logs timed out\n";
+            return false;
+        }
+
+        auto snap2 = c.snapshot();
+        std::vector<DeviceLogEntry> crashes2;
+        for (const auto& e : snap2->device_logs) {
+            if (e.kind == DeviceLogKind::Crash) {
+                crashes2.push_back(e);
+            }
+        }
+        if (crashes2.size() != 3 ||
+            crashes2[0].first_seen_epoch_s != ts0 || crashes2[0].captured_at != cap0 ||
+            crashes2[1].first_seen_epoch_s != ts1 || crashes2[1].captured_at != cap1 ||
+            crashes2[2].first_seen_epoch_s <= ts0) {
+            std::cerr << "FAIL: crash first_seen timestamp mutated across refresh or new crash did not get newer timestamp\n";
+            return false;
+        }
+        ts2 = crashes2[2].first_seen_epoch_s;
+        cap2 = crashes2[2].captured_at;
+
+        // UI Device Logs modal: verify individual Copy button copies only a single entry & Copy All copies all
+        c.post_inject_demo_crash_dump_for_preview();
+        if (!c.wait_idle(5000)) {
+            return false;
+        }
+        ui::DesktopStudioUi ui(c);
+        ui.initialize();
+        std::vector<std::string> copied_payloads;
+        ui.set_clipboard_handler([&copied_payloads](std::string_view text) {
+            copied_payloads.emplace_back(text);
+        });
+
+        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 900);
+        cairo_t* cr = cairo_create(surf);
+        ui.render(cr, 1280.0, 900.0);
+        // Click "View logs" on crash banner
+        ui.on_mouse_down(990.0, 97.0);
+        if (!c.wait_idle(5000)) {
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return false;
+        }
+        for (int f = 0; f < 30; ++f) {
+            ui.render(cr, 1280.0, 900.0);
+        }
+        // Click row 0 compact Copy button (in Crashes filter -> copies single crash entry)
+        ui.on_mouse_down(1008.0, 261.0);
+        ui.render(cr, 1280.0, 900.0);
+        if (copied_payloads.size() != 1 ||
+            copied_payloads[0].find("Phon Crash Report") == std::string::npos ||
+            copied_payloads[0].find("First seen ") == std::string::npos) {
+            std::cerr << "FAIL: single crash row Copy did not copy expected crash entry\n";
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return false;
+        }
+        // Switch filter to "All", render, then click "Copy All"
+        ui.on_mouse_down(263.0, 209.0);
+        ui.render(cr, 1280.0, 900.0);
+        ui.on_mouse_down(917.0, 209.0);
+        if (copied_payloads.size() != 2 ||
+            copied_payloads[1].size() <= copied_payloads[0].size() ||
+            copied_payloads[1].find("[LOG]") == std::string::npos) {
+            std::cerr << "FAIL: Copy All did not copy full combined crash + runtime log output\n";
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return false;
+        }
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+
+        // Disconnect must clear stale in-memory device logs
+        c.post_disconnect();
+        if (!c.wait_idle(5000) || !c.snapshot()->device_logs.empty()) {
+            std::cerr << "FAIL: post_disconnect did not clear device_logs\n";
+            return false;
+        }
+
+        // Reconnect Phon, fetch logs, then switch to stock device -> must clear stale device_logs
+        c.post_connect_demo_phon();
+        if (!c.wait_idle(10000)) {
+            return false;
+        }
+        c.post_fetch_device_logs();
+        if (!c.wait_idle(5000) || c.snapshot()->device_logs.empty()) {
+            return false;
+        }
+        c.post_connect_demo_model(phon::ModelId::S40);
+        if (!c.wait_idle(10000) || !c.snapshot()->device_logs.empty()) {
+            std::cerr << "FAIL: device switch did not clear stale device_logs\n";
+            return false;
+        }
+    }
+
+    // Wait >1s and reconstruct CoreController from disk: all 3 crash first_seen timestamps must persist
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    {
+        CoreController c2(/*enable_bt_discovery=*/false);
+        c2.set_auto_update_checks_enabled(false);
+        c2.start(phon::ModelId::S40);
+        c2.post_connect_demo_phon();
+        if (!c2.wait_idle(10000)) {
+            return false;
+        }
+        std::vector<uint8_t> three_slots = two_slots;
+        three_slots.insert(three_slots.end(), slot2.begin(), slot2.end());
+        c2.post_set_simulated_crash_dump_for_test(three_slots);
+        c2.post_fetch_device_logs();
+        if (!c2.wait_idle(5000)) {
+            return false;
+        }
+        auto snap = c2.snapshot();
+        std::vector<DeviceLogEntry> crashes;
+        for (const auto& e : snap->device_logs) {
+            if (e.kind == DeviceLogKind::Crash) {
+                crashes.push_back(e);
+            }
+        }
+        if (crashes.size() != 3 ||
+            crashes[0].first_seen_epoch_s != ts0 || crashes[0].captured_at != cap0 ||
+            crashes[1].first_seen_epoch_s != ts1 || crashes[1].captured_at != cap1 ||
+            crashes[2].first_seen_epoch_s != ts2 || crashes[2].captured_at != cap2) {
+            std::cerr << "FAIL: persisted crash first_seen_epoch_s changed after CoreController restart\n";
+            return false;
+        }
+
+        // Verify 64-entry cap by feeding 75 distinct crash slots across 3 batches
+        for (int batch = 0; batch < 3; ++batch) {
+            std::vector<uint8_t> batch_bytes;
+            for (int j = 0; j < 25; ++j) {
+                const uint32_t uptime = 50000u + static_cast<uint32_t>(batch * 100 + j);
+                const auto s = make_slot(
+                    phon::kCrashBank1Base,
+                    uptime,
+                    "cap_test_" + std::to_string(batch * 25 + j));
+                batch_bytes.insert(batch_bytes.end(), s.begin(), s.end());
+            }
+            c2.post_set_simulated_crash_dump_for_test(std::move(batch_bytes));
+            c2.post_fetch_device_logs();
+            if (!c2.wait_idle(5000)) {
+                return false;
+            }
+        }
+    }
+
+    // Count persisted crash_first_seen lines in settings.ini
+    const auto settings_file = temp_cfg / "openhaylou" / "settings.ini";
+    std::ifstream ifs(settings_file, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "FAIL: settings.ini missing after crash_first_seen persistence\n";
+        return false;
+    }
+    size_t persisted_count = 0;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("crash_first_seen=", 0) == 0) {
+            ++persisted_count;
+        }
+    }
+    if (persisted_count != DesktopSettings::kMaxCrashFirstSeenEntries) {
+        std::cerr << "FAIL: expected crash_first_seen capped at "
+                  << DesktopSettings::kMaxCrashFirstSeenEntries
+                  << ", got " << persisted_count << "\n";
+        return false;
+    }
+
+    std::filesystem::remove_all(temp_cfg, ec);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1577,9 +1830,14 @@ int main() {
         return 9;
     }
 
-    std::cout << "[desktop_stress_test] 10/10 Touch sleep mode, Phon build info/logs, crash fingerprint & GitHub SHA-256 OTA...\n";
+    std::cout << "[desktop_stress_test] 10/11 Touch sleep mode, Phon build info/logs, crash fingerprint & GitHub SHA-256 OTA...\n";
     if (!run_release_readiness_features_test()) {
         return 10;
+    }
+
+    std::cout << "[desktop_stress_test] 11/11 Device logs crash first_seen persistence, disconnect clear & per-entry copy...\n";
+    if (!run_device_logs_first_seen_and_copy_test()) {
+        return 11;
     }
 
     std::cout << "[desktop_stress_test] ALL SUITES PASSED (0 deadlocks, 0 races, 0 UAR/UAF)\n";

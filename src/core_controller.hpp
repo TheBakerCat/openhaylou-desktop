@@ -44,7 +44,9 @@ struct DeviceLogEntry {
     uint64_t id = 0;
     DeviceLogKind kind = DeviceLogKind::Runtime;
     int64_t captured_epoch_ms = 0;
+    int64_t first_seen_epoch_s = 0;
     std::string captured_at;
+    std::string fingerprint;
     uint32_t uptime_ms = 0;
     uint32_t sort_order = 0;
     uint8_t bank = 0;
@@ -53,12 +55,20 @@ struct DeviceLogEntry {
     std::string full_text;
 };
 
+struct CrashFirstSeenEntry {
+    std::string fingerprint;
+    int64_t first_seen_epoch_s = 0;
+};
+
 struct DesktopSettings {
+    static constexpr size_t kMaxCrashFirstSeenEntries = 64;
+
     std::string dismissed_crash_fingerprint;
     UpdateCheckInterval update_check_interval = UpdateCheckInterval::Daily;
     int64_t last_update_check_epoch_s = 0;
     std::string skipped_app_tag;
     std::string skipped_fw_tag;
+    std::vector<CrashFirstSeenEntry> crash_first_seen;
 };
 
 // Immutable UI state snapshot published atomically to the UI render thread.
@@ -303,6 +313,7 @@ public:
 
     // Test-only helper for multi-threaded TSan/ASan notification stress verification (never shown in UI)
     void post_simulate_earcup_event_for_test();
+    void post_set_simulated_crash_dump_for_test(std::vector<uint8_t> raw_dump);
 
     // Pure display helper computing composite 10-band curve gains from an immutable snapshot
     [[nodiscard]] static std::array<double, 10> display_eq_gains_for(const UiSnapshot& snap);

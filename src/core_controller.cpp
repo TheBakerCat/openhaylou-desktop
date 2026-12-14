@@ -439,6 +439,39 @@ std::string json_escape(std::string_view in) {
     return out;
 }
 
+std::string make_crash_slot_fingerprint(const phon::PhonCrashSlotInfo& slot) {
+    const std::string& body = !slot.formatted.empty() ? slot.formatted : slot.log_tail;
+    return std::to_string(slot.slot_index) + "|" +
+           std::to_string(slot.bank) + "|" +
+           std::to_string(slot.uptime_ms) + "|" +
+           fnv1a_hex(body);
+}
+
+int64_t upsert_crash_first_seen(
+    DesktopSettings& settings,
+    std::string_view fingerprint,
+    int64_t now_s,
+    bool& out_dirty) {
+    for (const auto& item : settings.crash_first_seen) {
+        if (item.fingerprint == fingerprint && item.first_seen_epoch_s > 0) {
+            return item.first_seen_epoch_s;
+        }
+    }
+    const int64_t recorded_s = std::max<int64_t>(1, now_s);
+    settings.crash_first_seen.push_back(CrashFirstSeenEntry{std::string(fingerprint), recorded_s});
+    while (settings.crash_first_seen.size() > DesktopSettings::kMaxCrashFirstSeenEntries) {
+        auto oldest = std::min_element(
+            settings.crash_first_seen.begin(),
+            settings.crash_first_seen.end(),
+            [](const CrashFirstSeenEntry& a, const CrashFirstSeenEntry& b) {
+                return a.first_seen_epoch_s < b.first_seen_epoch_s;
+            });
+        settings.crash_first_seen.erase(oldest);
+    }
+    out_dirty = true;
+    return recorded_s;
+}
+
 std::string serialize_pro_eq_cache_json(const dsp::PeqStudioState& st) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(4);
@@ -1149,6 +1182,13 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.phon_fit_max_boost_db_x10 = worker_phon_fit_max_boost_db_x10_;
         snap.auracast_sources = worker_auracast_sources_;
         snap.auracast_scanning = false;
+        if (snap.device_state.connection == phon::ConnectionState::Disconnected) {
+            snap.device_logs.clear();
+            snap.device_logs_loading = false;
+            snap.device_logs_error.clear();
+            snap.last_logs_exported_path.clear();
+            snap.crash_dump = dsp::CrashDumpNotice{};
+        }
         snap.sync_status = (snap.device_state.connection == phon::ConnectionState::Connected)
             ? (worker_using_sim_ ? dsp::ConnectionSyncStatus::Demo : dsp::ConnectionSyncStatus::Connected)
             : dsp::ConnectionSyncStatus::Disconnected;
@@ -1200,6 +1240,13 @@ void CoreController::worker_disconnect() {
     worker_phon_fit_comp_enabled_ = true;
     worker_phon_fit_max_boost_db_x10_ = 40;
     worker_auracast_sources_.clear();
+    mutate_snapshot([](UiSnapshot& s) {
+        s.device_logs.clear();
+        s.device_logs_loading = false;
+        s.device_logs_error.clear();
+        s.last_logs_exported_path.clear();
+        s.crash_dump = dsp::CrashDumpNotice{};
+    });
 }
 
 void CoreController::worker_connect_demo(phon::ModelId model_id) {
@@ -3276,6 +3323,14 @@ void CoreController::post_simulate_earcup_event_for_test() {
     });
 }
 
+void CoreController::post_set_simulated_crash_dump_for_test(std::vector<uint8_t> raw_dump) {
+    enqueue_task([this, raw_dump = std::move(raw_dump)]() {
+        if (sim_transport_) {
+            sim_transport_->set_simulated_crash_dump(raw_dump);
+        }
+    });
+}
+
 void CoreController::worker_fetch_wave2_phon_state() {
     if (!phon_client_) {
         return;
@@ -4917,6 +4972,7 @@ void CoreController::post_fetch_device_logs() {
     enqueue_task([this]() {
         if (worker_firmware_flavor_ != phon::FirmwareFlavor::Phon || !phon_client_) {
             mutate_snapshot([](UiSnapshot& s) {
+                s.device_logs.clear();
                 s.device_logs_loading = false;
                 s.device_logs_error = "Connect a Phon headset to read logs";
             });
@@ -4925,6 +4981,7 @@ void CoreController::post_fetch_device_logs() {
 
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        const int64_t now_s = std::max<int64_t>(1, now_ms / 1000);
         const std::string now_str = format_epoch_ms_timestamp(now_ms);
 
         std::vector<DeviceLogEntry> entries;
@@ -4934,22 +4991,39 @@ void CoreController::post_fetch_device_logs() {
 
         auto crash_res = phon_client_->read_all_crash_dumps(3000);
         if (crash_res.ok()) {
-            for (const auto& slot : *crash_res.value) {
-                DeviceLogEntry e{};
-                e.id = next_id++;
-                e.kind = DeviceLogKind::Crash;
-                e.captured_epoch_ms = now_ms;
-                e.captured_at = now_str;
-                e.uptime_ms = slot.uptime_ms;
-                e.sort_order = seq_order++;
-                e.bank = slot.bank;
-                e.crc_valid = slot.crc_valid;
-                e.summary = "Crash slot #" + std::to_string(slot.slot_index) +
-                            " · " + (slot.reason.empty() ? std::string("Reset") : slot.reason) +
-                            " · Bank " + std::to_string(slot.bank) +
-                            " · +" + format_uptime_short(slot.uptime_ms);
-                e.full_text = slot.formatted;
-                entries.push_back(std::move(e));
+            bool settings_dirty = false;
+            std::optional<DesktopSettings> settings_to_save;
+            {
+                std::lock_guard<std::mutex> lk(settings_mutex_);
+                for (const auto& slot : *crash_res.value) {
+                    const std::string fp = make_crash_slot_fingerprint(slot);
+                    const int64_t first_seen_s = upsert_crash_first_seen(settings_, fp, now_s, settings_dirty);
+                    const int64_t first_seen_ms = first_seen_s * 1000;
+
+                    DeviceLogEntry e{};
+                    e.id = next_id++;
+                    e.kind = DeviceLogKind::Crash;
+                    e.captured_epoch_ms = first_seen_ms;
+                    e.first_seen_epoch_s = first_seen_s;
+                    e.captured_at = "First seen " + format_epoch_ms_timestamp(first_seen_ms);
+                    e.fingerprint = fp;
+                    e.uptime_ms = slot.uptime_ms;
+                    e.sort_order = seq_order++;
+                    e.bank = slot.bank;
+                    e.crc_valid = slot.crc_valid;
+                    e.summary = "Crash slot #" + std::to_string(slot.slot_index) +
+                                " · " + (slot.reason.empty() ? std::string("Reset") : slot.reason) +
+                                " · Bank " + std::to_string(slot.bank) +
+                                " · +" + format_uptime_short(slot.uptime_ms);
+                    e.full_text = slot.formatted;
+                    entries.push_back(std::move(e));
+                }
+                if (settings_dirty) {
+                    settings_to_save = settings_;
+                }
+            }
+            if (settings_to_save.has_value()) {
+                save_desktop_settings_to_disk(*settings_to_save);
             }
         } else {
             err_msg = crash_res.error.message;
@@ -5278,7 +5352,35 @@ DesktopSettings CoreController::load_desktop_settings_from_disk() {
             out.skipped_app_tag = val;
         } else if (key == "skipped_fw_tag") {
             out.skipped_fw_tag = val;
+        } else if (key == "crash_first_seen") {
+            const size_t comma = val.find(',');
+            if (comma != std::string::npos) {
+                const std::string epoch_str = trim_copy(std::string_view(val).substr(0, comma));
+                const std::string fp = trim_copy(std::string_view(val).substr(comma + 1));
+                char* endp = nullptr;
+                const int64_t epoch_s = std::strtoll(epoch_str.c_str(), &endp, 10);
+                if (endp != epoch_str.c_str() && *endp == '\0' && epoch_s > 0 && !fp.empty()) {
+                    auto it = std::find_if(
+                        out.crash_first_seen.begin(),
+                        out.crash_first_seen.end(),
+                        [&fp](const CrashFirstSeenEntry& item) { return item.fingerprint == fp; });
+                    if (it == out.crash_first_seen.end()) {
+                        out.crash_first_seen.push_back(CrashFirstSeenEntry{fp, epoch_s});
+                    } else if (epoch_s < it->first_seen_epoch_s) {
+                        it->first_seen_epoch_s = epoch_s;
+                    }
+                }
+            }
         }
+    }
+    while (out.crash_first_seen.size() > DesktopSettings::kMaxCrashFirstSeenEntries) {
+        auto oldest = std::min_element(
+            out.crash_first_seen.begin(),
+            out.crash_first_seen.end(),
+            [](const CrashFirstSeenEntry& a, const CrashFirstSeenEntry& b) {
+                return a.first_seen_epoch_s < b.first_seen_epoch_s;
+            });
+        out.crash_first_seen.erase(oldest);
     }
     return out;
 }
@@ -5303,6 +5405,13 @@ void CoreController::save_desktop_settings_to_disk(const DesktopSettings& settin
         << "last_update_check_epoch_s=" << settings.last_update_check_epoch_s << "\n"
         << "skipped_app_tag=" << sanitize_val(settings.skipped_app_tag) << "\n"
         << "skipped_fw_tag=" << sanitize_val(settings.skipped_fw_tag) << "\n";
+    for (size_t i = 0; i < settings.crash_first_seen.size() && i < DesktopSettings::kMaxCrashFirstSeenEntries; ++i) {
+        const auto& entry = settings.crash_first_seen[i];
+        if (!entry.fingerprint.empty() && entry.first_seen_epoch_s > 0) {
+            ofs << "crash_first_seen=" << entry.first_seen_epoch_s << ","
+                << sanitize_val(entry.fingerprint) << "\n";
+        }
+    }
     ofs.close();
     std::filesystem::rename(tmp, file, ec);
 }

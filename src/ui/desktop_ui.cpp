@@ -19,6 +19,14 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+std::string format_single_log_clipboard(const DeviceLogEntry& e) {
+    std::ostringstream oss;
+    oss << "[" << e.captured_at << "] "
+        << (e.kind == DeviceLogKind::Crash ? "[CRASH] " : "[LOG] ")
+        << e.full_text;
+    return oss.str();
+}
+
 std::string format_khz(uint32_t hz) {
     char buf[32];
     if (hz % 1000 == 0) {
@@ -599,6 +607,20 @@ void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
 
     const bool any_modal_open =
         logs_modal_open_ || update_modal_open_ || (confirm_dialog_ != ConfirmDialogKind::None);
+    if (copied_log_id_.has_value()) {
+        if (now - copied_log_time_ >= std::chrono::milliseconds(1500)) {
+            copied_log_id_.reset();
+        } else if (logs_modal_open_) {
+            animating_now_ = true;
+        }
+    }
+    if (!transient_copy_notice_.empty()) {
+        if (now - transient_copy_notice_time_ >= std::chrono::milliseconds(2500)) {
+            transient_copy_notice_.clear();
+        } else if (logs_modal_open_) {
+            animating_now_ = true;
+        }
+    }
     const double modal_target = any_modal_open ? 1.0 : 0.0;
     if (std::abs(modal_target - modal_transition_progress_) < 0.005) {
         modal_transition_progress_ = modal_target;
@@ -3856,6 +3878,7 @@ void DesktopStudioUi::render_update_tab(
                     logs_modal_open_ = true;
                     logs_filter_ = LogFilterKind::All;
                     logs_scroll_offset_ = 0;
+                    copied_log_id_.reset();
                     transient_copy_notice_.clear();
                     controller_.post_fetch_device_logs();
                 },
@@ -4060,7 +4083,11 @@ void DesktopStudioUi::render_device_logs_modal(
         "",
         ButtonVisual::Secondary,
         p,
-        [this]() { logs_modal_open_ = false; },
+        [this]() {
+            logs_modal_open_ = false;
+            copied_log_id_.reset();
+            transient_copy_notice_.clear();
+        },
         IconId::Close);
 
     // Filter pills + Sort + Refresh + Copy + Export
@@ -4120,26 +4147,27 @@ void DesktopStudioUi::render_device_logs_modal(
     rx -= 92.0;
 
     draw_button(
-        cr, "logs_copy_btn", {rx - 84.0, ty, 84.0, 30.0}, "Copy", ButtonVisual::Secondary, p,
+        cr, "logs_copy_btn", {rx - 94.0, ty, 94.0, 30.0}, "Copy All", ButtonVisual::Secondary, p,
         [this, filtered]() {
             std::ostringstream oss;
             for (const auto* e : filtered) {
-                oss << "[" << e->captured_at << "] "
-                    << (e->kind == DeviceLogKind::Crash ? "[CRASH] " : "[LOG] ")
-                    << e->full_text << "\n";
+                oss << format_single_log_clipboard(*e) << "\n";
             }
             if (clipboard_cb_) {
                 clipboard_cb_(oss.str());
             }
-            transient_copy_notice_ = filtered.empty() ? "Nothing to copy" : "Copied to clipboard";
+            copied_log_id_.reset();
+            transient_copy_notice_ = filtered.empty() ? "Nothing to copy" : "Copied all to clipboard";
+            transient_copy_notice_time_ = std::chrono::steady_clock::now();
         });
-    rx -= 92.0;
+    rx -= 102.0;
 
     draw_button(
-        cr, "logs_refresh_btn", {rx - 88.0, ty, 88.0, 30.0},
+        cr, "logs_refresh_btn", {rx - 90.0, ty, 90.0, 30.0},
         snap.device_logs_loading ? "Loading…" : "Refresh",
         ButtonVisual::Secondary, p,
         [this]() {
+            copied_log_id_.reset();
             transient_copy_notice_.clear();
             controller_.post_fetch_device_logs();
         },
@@ -4164,7 +4192,7 @@ void DesktopStudioUi::render_device_logs_modal(
         text_.draw_in_row(cr, empty_msg, list_box.x + 16.0, list_box.y, list_box.h,
                           {FontRole::SansRegular, 13.5, false, 0.0}, p.text_muted);
     } else {
-        const double row_h = 36.0;
+        const double row_h = 38.0;
         const size_t visible_rows = std::max<size_t>(1, static_cast<size_t>((list_box.h - 16.0) / row_h));
         if (logs_scroll_offset_ >= filtered.size()) {
             logs_scroll_offset_ = 0;
@@ -4187,23 +4215,44 @@ void DesktopStudioUi::render_device_logs_modal(
                 cairo_fill(cr);
             }
             const bool is_crash = (entry->kind == DeviceLogKind::Crash);
-            const Rect tag_r{rr.x + 8.0, rr.y + 6.0, 56.0, 20.0};
+            const Rect tag_r{rr.x + 8.0, rr.y + (rr.h - 20.0) * 0.5, 56.0, 20.0};
             draw_rounded_rect(cr, tag_r, 5.0);
             set_source(cr, is_crash ? p.danger.with_alpha(0.18) : p.bg_raised);
             cairo_fill(cr);
             text_.draw_in_row(cr, is_crash ? "CRASH" : "LOG", tag_r.x + 8.0, tag_r.y, tag_r.h,
                               {FontRole::MonoMedium, 10.5, true, 0.0}, is_crash ? p.danger : p.text_muted);
 
-            text_.draw_in_row(cr, entry->captured_at, tag_r.x + tag_r.w + 10.0, rr.y, rr.h,
-                              {FontRole::MonoRegular, 11.5, true, 0.0}, p.text_muted);
+            const TextStyle ts_style{FontRole::MonoRegular, 11.5, true, 0.0};
+            const double ts_x = tag_r.x + tag_r.w + 10.0;
+            text_.draw_in_row(cr, entry->captured_at, ts_x, rr.y, rr.h,
+                              ts_style, p.text_muted);
 
-            const double msg_x = tag_r.x + tag_r.w + 158.0;
-            const double max_w = std::max(80.0, rr.x + rr.w - 10.0 - msg_x);
+            const double ts_w = text_.measure(entry->captured_at, ts_style).width;
+            const double msg_x = ts_x + std::max(148.0, ts_w + 14.0);
+            const Rect copy_r{rr.x + rr.w - 68.0 - 6.0, rr.y + (rr.h - 24.0) * 0.5, 68.0, 24.0};
+            const double max_w = std::max(60.0, copy_r.x - 10.0 - msg_x);
             const TextStyle sum_ts{FontRole::SansRegular, 12.5, false, 0.0};
             text_.draw_in_row(cr, text_.ellipsize(entry->summary, sum_ts, max_w),
                               msg_x, rr.y, rr.h, sum_ts, p.text_primary);
 
             register_hit(hid, rr, [this, eid = entry->id]() { selected_log_id_ = eid; });
+            const bool just_copied = copied_log_id_.has_value() && (*copied_log_id_ == entry->id);
+            draw_button(
+                cr,
+                "log_copy_entry_" + std::to_string(i),
+                copy_r,
+                just_copied ? "Copied" : "Copy",
+                just_copied ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                p,
+                [this, eid = entry->id, payload = format_single_log_clipboard(*entry)]() {
+                    if (clipboard_cb_) {
+                        clipboard_cb_(payload);
+                    }
+                    copied_log_id_ = eid;
+                    copied_log_time_ = std::chrono::steady_clock::now();
+                    transient_copy_notice_ = "Copied entry";
+                    transient_copy_notice_time_ = copied_log_time_;
+                });
             ly += row_h;
         }
         if (!selected_entry && !filtered.empty()) {

@@ -111,6 +111,8 @@ void DesktopStudioUi::render_crash_dump_banner(
             logs_modal_open_ = true;
             logs_filter_ = LogFilterKind::Crashes;
             logs_scroll_offset_ = 0;
+            copied_log_id_.reset();
+            transient_copy_notice_.clear();
             controller_.post_fetch_device_logs();
         });
 

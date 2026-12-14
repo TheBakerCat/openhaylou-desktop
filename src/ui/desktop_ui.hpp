@@ -288,7 +288,10 @@ private:
     bool logs_sort_newest_first_ = true;
     size_t logs_scroll_offset_ = 0;
     std::optional<uint64_t> selected_log_id_;
+    std::optional<uint64_t> copied_log_id_;
+    std::chrono::steady_clock::time_point copied_log_time_{};
     std::string transient_copy_notice_;
+    std::chrono::steady_clock::time_point transient_copy_notice_time_{};
 
     bool update_modal_open_ = false;
     bool update_select_app_ = true;
