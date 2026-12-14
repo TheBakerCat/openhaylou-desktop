@@ -4135,7 +4135,7 @@ void DesktopStudioUi::render_device_logs_modal(
     }
     std::sort(filtered.begin(), filtered.end(), [newest = logs_sort_newest_first_](const DeviceLogEntry* a, const DeviceLogEntry* b) {
         auto key = [](const DeviceLogEntry* e) {
-            return std::tuple<int64_t, uint32_t, uint32_t>(e->captured_epoch_ms, e->uptime_ms, e->sort_order);
+            return std::tuple<int64_t, uint32_t, uint32_t>(e->captured_epoch_ms, e->sort_order, e->uptime_ms);
         };
         return newest ? (key(a) > key(b)) : (key(a) < key(b));
     });
