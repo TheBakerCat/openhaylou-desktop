@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Dependencies
+        run: brew install sdl3 cairo freetype harfbuzz pkg-config ninja
+
+      - name: Configure CMake (C++20)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENHAYLOU_DESKTOP_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify macOS Bundle & CLI
+        run: |
+          test -x build/OpenHaylou.app/Contents/MacOS/openhaylou_desktop
+          test -f build/OpenHaylou.app/Contents/Info.plist
+          ./build/openhaylou_desktop --help
+
+  linux-container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build and Test Linux Image (Dockerfile)
+        run: docker build --progress=plain -t openhaylou-desktop:ci .
