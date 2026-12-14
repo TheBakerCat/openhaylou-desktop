@@ -257,6 +257,18 @@ void DesktopStudioUi::render_studio_tab(
         p,
         [this, next = !studio.auto_preamp_enabled]() { controller_.post_toggle_pro_peq_auto_preamp(next); });
 
+    const std::string connected_model_name =
+        (snap.device_state.connection == phon::ConnectionState::Connected)
+            ? ((snap.phon_has_build_info && !snap.phon_build_info.model_name.empty())
+                   ? snap.phon_build_info.model_name
+                   : (!snap.device_profile.display_name.empty()
+                          ? snap.device_profile.display_name
+                          : snap.device_state.bluetooth_name))
+            : std::string{};
+    const std::string autoeq_profile_label = connected_model_name.empty()
+        ? "AutoEQ"
+        : (connected_model_name + " AutoEQ");
+
     // Layer bar row
     double lx = peq_card.x + pad;
     const double ly = peq_card.y + 54.0;
@@ -285,13 +297,13 @@ void DesktopStudioUi::render_studio_tab(
             cr, lbl, lr.x + 20.0, lr.y, lr.h, lts,
             enabled ? p.text_primary : p.text_muted);
 
-        register_hit("peq_layer_" + std::to_string(i), lr, [this, kind, cnt]() {
+        register_hit("peq_layer_" + std::to_string(i), lr, [this, kind, cnt, autoeq_profile_label]() {
             if (kind == dsp::PeqLayerKind::Base) {
                 controller_.post_toggle_pro_peq_layer(dsp::PeqLayerKind::Base);
                 return;
             }
             if (kind == dsp::PeqLayerKind::AutoEq && cnt == 0) {
-                controller_.post_import_autoeq_text(kSampleAutoEqProfile, "Haylou S40 AutoEQ");
+                controller_.post_import_autoeq_text(kSampleAutoEqProfile, autoeq_profile_label);
                 return;
             }
             controller_.post_set_pro_peq_active_layer(kind);
@@ -718,11 +730,11 @@ void DesktopStudioUi::render_studio_tab(
             cr,
             "autoeq_import_sample",
             {autoeq_card.x + pad, ay + 34.0, import_btn_w, 34.0},
-            "Import AutoEQ S40 profile (.txt)",
+            "Import AutoEQ profile (.txt)",
             ButtonVisual::Secondary,
             p,
-            [this]() {
-                controller_.post_import_autoeq_text(kSampleAutoEqProfile, "Haylou S40 AutoEQ");
+            [this, autoeq_profile_label]() {
+                controller_.post_import_autoeq_text(kSampleAutoEqProfile, autoeq_profile_label);
             });
 
         draw_button(

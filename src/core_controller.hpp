@@ -417,6 +417,7 @@ private:
     uint8_t worker_phon_fit_max_boost_db_x10_ = 40;
     std::vector<phon::PhonAuracastSource> worker_auracast_sources_;
     std::string worker_phon_cache_key_;
+    std::string worker_phon_target_name_;
     bool user_explicit_disconnect_ = false;
     std::string auto_connecting_phon_token_;
 

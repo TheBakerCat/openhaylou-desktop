@@ -292,6 +292,36 @@ int compare_semver(const SemVer& a, const SemVer& b) noexcept {
     return 0;
 }
 
+std::string resolve_phon_ota_board_slug(
+    phon::ModelId model_id,
+    const std::string& model_name) {
+    std::string_view sv(model_name);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    const std::string lower = to_lower_ascii(sv);
+
+    // Check explicit board / model names first so boards sharing fallback ModelIds
+    // (e.g., generic_br28 reporting PHON_MODEL_ID_GENERIC=0 or legacy S40 caps) never
+    // resolve to the wrong OTA package prefix.
+    if (lower == "generic_br28" || lower == "generic-br28" ||
+        lower == "phon_generic_br28" || lower == "phon generic br28" ||
+        lower == "phon-br28" || lower == "phon-br28 le" || lower == "phon br28") {
+        return "generic-br28";
+    }
+    if (lower == "haylou s40" || lower == "phon-s40" || lower == "phon-s40 le" ||
+        lower == "phon s40" || lower == "phon_s40" || lower == "s40") {
+        return "s40";
+    }
+    if (lower.empty() && model_id == phon::ModelId::S40) {
+        return "s40";
+    }
+    return {};
+}
+
 GitHubReleaseChecker::GitHubReleaseChecker()
     : http_get_(default_http_get) {}
 
@@ -680,8 +710,9 @@ UpdateCheckSummary GitHubReleaseChecker::check_for_updates(
         }
     }
 
-    // 2. Phon Firmware release check (only when Phon connected)
-    if (phon_connected) {
+    // 2. Phon Firmware release check (only when Phon connected with a resolved board prefix)
+    const std::string lower_prefix = to_lower_ascii(fw_model_prefix);
+    if (phon_connected && !lower_prefix.empty()) {
         auto rel = fetch_latest_release("TheBakerCat/phon-fw");
         if (rel.ok() && !rel.value->draft) {
             any_ok = true;
@@ -700,7 +731,8 @@ UpdateCheckSummary GitHubReleaseChecker::check_for_updates(
                         sha_url = a.browser_download_url;
                     } else if (lower.size() > 8 &&
                                lower.compare(lower.size() - 8, 8, ".phonota") == 0 &&
-                               (fw_model_prefix.empty() || starts_with(lower, fw_model_prefix))) {
+                               !lower_prefix.empty() &&
+                               starts_with(lower, lower_prefix)) {
                         fw_name = a.name;
                         fw_url = a.browser_download_url;
                     }

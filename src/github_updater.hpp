@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "phon/device_registry.hpp"
 #include "phon/types.hpp"
 
 #include <cstdint>
@@ -66,6 +67,10 @@ struct SemVer {
 
 [[nodiscard]] SemVer parse_semver(std::string_view raw) noexcept;
 [[nodiscard]] int compare_semver(const SemVer& a, const SemVer& b) noexcept;
+
+[[nodiscard]] std::string resolve_phon_ota_board_slug(
+    phon::ModelId model_id,
+    const std::string& model_name);
 
 struct GitHubReleaseAsset {
     std::string name;
@@ -135,7 +140,7 @@ public:
         bool phon_connected,
         std::string_view current_fw_version,
         bool fw_is_release,
-        std::string_view fw_model_prefix = "phon-s40-") const;
+        std::string_view fw_model_prefix = "") const;
 
     [[nodiscard]] phon::Result<std::vector<uint8_t>> download_and_verify_firmware(
         std::string_view asset_download_url,

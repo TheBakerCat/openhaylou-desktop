@@ -801,19 +801,38 @@ struct MacBleCentralState {
         _peripherals[key] = peripheral;
     }
 
-    const std::string rawName = (localName && [localName UTF8String])
-        ? [localName UTF8String]
-        : "Phon-S40";
+    const bool has_local_name = (localName && [localName UTF8String] && localName.length > 0);
+    const std::string fallback_name =
+        (beacon.has_manufacturer_beacon && beacon.matched_model == phon::ModelId::S40)
+            ? "Phon-S40"
+            : "Phon Device";
+    const std::string rawName = has_local_name ? [localName UTF8String] : fallback_name;
     openhaylou::desktop::platform::PairedBtDevice dev;
     dev.device_token = token;
-    dev.display_name = openhaylou::desktop::platform::sanitize_device_label(rawName, "Phon-S40");
+    dev.display_name = openhaylou::desktop::platform::sanitize_device_label(rawName, fallback_name);
     dev.redacted_address = std::string(phon::kRedactedMacPlaceholder);
     dev.is_connected = isConnected;
     dev.is_haylou_candidate = true;
     dev.rssi_dbm = (rssi == 127) ? 0 : rssi;
     dev.firmware_flavor = phon::FirmwareFlavor::Phon;
     dev.phon_beacon = beacon;
-    dev.model_hint = static_cast<phon::ModelId>(beacon.model_id);
+    {
+        std::string lower_name = dev.display_name;
+        std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (beacon.has_manufacturer_beacon) {
+            if (beacon.model_id == 0u && lower_name.find("s35") == std::string::npos) {
+                dev.model_hint = phon::ModelId::Unknown;
+            } else {
+                dev.model_hint = static_cast<phon::ModelId>(beacon.model_id);
+            }
+        } else {
+            dev.model_hint = (lower_name.find("s40") != std::string::npos)
+                ? phon::ModelId::S40
+                : phon::ModelId::Unknown;
+        }
+    }
 
     std::function<void(std::vector<openhaylou::desktop::platform::PairedBtDevice>)> cb;
     std::vector<openhaylou::desktop::platform::PairedBtDevice> list;
@@ -845,9 +864,11 @@ struct MacBleCentralState {
     }
     NSArray<CBPeripheral*>* connected = [_central retrieveConnectedPeripheralsWithServices:@[_svcUuid]];
     for (CBPeripheral* p in connected) {
-        auto beacon = phon::parse_phon_advertisement({}, true, p.name ? [p.name UTF8String] : "Phon-S40");
+        NSString* pname = (p.name && p.name.length > 0) ? p.name : nil;
+        const char* nameUtf8 = pname ? [pname UTF8String] : "";
+        auto beacon = phon::parse_phon_advertisement({}, true, nameUtf8);
         if (beacon.ok()) {
-            [self recordPhonPeripheral:p beacon:*beacon.value localName:p.name rssi:0 isConnected:true];
+            [self recordPhonPeripheral:p beacon:*beacon.value localName:pname rssi:0 isConnected:true];
         }
     }
 }

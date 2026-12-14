@@ -1036,14 +1036,49 @@ void CoreController::worker_fetch_smart_anc_state() {
 
 void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) {
     worker_drain_phon_events();
+    std::optional<phon::PhonSessionSnapshot> phon_snap_opt;
+    std::string reported_model_name;
+    std::string reported_device_name = worker_phon_target_name_;
+    if (phon_client_) {
+        phon_snap_opt = phon_client_->snapshot();
+        if (phon_snap_opt->has_build_info && !phon_snap_opt->build_info.model_name.empty()) {
+            reported_model_name = phon_snap_opt->build_info.model_name;
+        }
+        if (phon_snap_opt->has_device_name && !phon_snap_opt->device_name.empty()) {
+            reported_device_name = phon_snap_opt->device_name;
+        }
+    }
+
     phon::ModelId model_id = worker_phon_caps_
         ? static_cast<phon::ModelId>(worker_phon_caps_->model_id)
-        : phon::ModelId::S40;
+        : phon::ModelId::Unknown;
+    const auto* reg = phon::DeviceRegistry::find_by_model(model_id);
+    const bool reg_matches_reported_model = (reg != nullptr) &&
+        (reported_model_name.empty() ||
+         phon::DeviceRegistry::identify_device(std::nullopt, reported_model_name) == reg);
+    // PHON_MODEL_ID_GENERIC == 0 collides with ModelId::S35 == 0; avoid labeling generic
+    // Phon boards as Haylou S35 ANC when their name identifies a Phon device instead of S35.
+    const bool generic_id_collision = (model_id == phon::ModelId::S35) &&
+        !reported_device_name.empty() &&
+        reported_device_name.find("S35") == std::string::npos &&
+        reported_device_name.find("s35") == std::string::npos;
+
     phon::DeviceProfile prof{};
-    if (const auto* reg = phon::DeviceRegistry::find_by_model(model_id)) {
+    if (reg != nullptr && reg_matches_reported_model && !generic_id_collision) {
         prof = *reg;
-    } else if (const auto* s40 = phon::DeviceRegistry::find_by_model(phon::ModelId::S40)) {
-        prof = *s40;
+    } else {
+        prof.model_id = (generic_id_collision || !reg_matches_reported_model)
+            ? phon::ModelId::Unknown
+            : model_id;
+        prof.group = (worker_phon_caps_ && worker_phon_caps_->has_feature(phon::PhonFeatureFlags::TwsBattery))
+            ? phon::DeviceGroup::Tws
+            : phon::DeviceGroup::Headset;
+        prof.form_factor = (prof.group == phon::DeviceGroup::Tws)
+            ? phon::DeviceFormFactor::TwsInEar
+            : phon::DeviceFormFactor::OverEarHeadphone;
+        prof.display_name = !reported_model_name.empty()
+            ? reported_model_name
+            : (!reported_device_name.empty() ? reported_device_name : "Phon Device");
     }
     if (worker_phon_caps_) {
         apply_phon_caps_to_profile(prof, *worker_phon_caps_);
@@ -1054,7 +1089,9 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.device_state.connection = (phon_client_ && phon_client_->is_connected())
             ? phon::ConnectionState::Connected
             : phon::ConnectionState::Disconnected;
-        std::string resolved_name = prof.display_name;
+        std::string resolved_name = !reported_device_name.empty()
+            ? reported_device_name
+            : prof.display_name;
         snap.device_state.battery.single_percent = worker_phon_state_.battery_percent;
         snap.device_state.battery.left_charging = (worker_phon_state_.charging_flags & 0x01u) != 0u;
         snap.device_state.anc_mode = phon_anc_to_openhaylou(worker_phon_state_.anc_mode);
@@ -1065,13 +1102,10 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.phon_has_build_info = false;
         snap.phon_build_info = phon::PhonBuildInfo{};
         snap.phon_active_bank = worker_phon_state_.active_bank;
-        if (phon_client_) {
-            const auto phon_snap = phon_client_->snapshot();
+        if (phon_snap_opt.has_value()) {
+            const auto& phon_snap = *phon_snap_opt;
             if (phon_snap.has_peripheral_config) {
                 snap.peripherals = map_peripheral_to_ui(phon_snap.peripheral_config);
-            }
-            if (phon_snap.has_device_name && !phon_snap.device_name.empty()) {
-                resolved_name = phon_snap.device_name;
             }
             if (phon_snap.has_build_info) {
                 snap.phon_has_build_info = true;
@@ -1129,6 +1163,7 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
 void CoreController::worker_disconnect() {
     cancel_pro_peq_autosave();
     worker_phon_cache_key_.clear();
+    worker_phon_target_name_.clear();
     client_.disconnect();
     client_.set_transport(nullptr);
     {
@@ -1229,6 +1264,7 @@ void CoreController::worker_connect_demo_phon() {
     }
     worker_phon_factory_comp_ = true;
     worker_phon_cache_key_.clear();
+    worker_phon_target_name_ = "Phon-S40";
     worker_fetch_smart_anc_state();
     worker_fetch_wave2_phon_state();
     worker_fetch_wave3_phon_state();
@@ -1247,10 +1283,11 @@ void CoreController::worker_connect_phon_gatt(
         return;
     }
 
-    mutate_snapshot([](UiSnapshot& s) {
+    mutate_snapshot([&target](UiSnapshot& s) {
         s.busy = false;
         s.sync_status = dsp::ConnectionSyncStatus::Connecting;
-        s.status_message = "Connecting to Phon headset...";
+        s.status_message = "Connecting to " +
+            platform::sanitize_device_label(target.display_name, "Phon device") + "...";
         s.status_is_error = false;
     });
 
@@ -1429,6 +1466,7 @@ void CoreController::worker_connect_phon_gatt(
     worker_firmware_flavor_ = phon::FirmwareFlavor::Phon;
     worker_using_sim_ = false;
     worker_paired_idx_ = paired_idx;
+    worker_phon_target_name_ = target.display_name;
     worker_sync_from_phon("Connected to " + target.display_name);
 }
 
@@ -5136,6 +5174,7 @@ void CoreController::worker_run_github_update_check(bool manual) {
         phon_client_ && phon_client_->is_connected();
     std::string fw_ver;
     bool fw_is_rel = false;
+    std::string fw_model_prefix;
     if (phon_connected) {
         if (snap_now->phon_has_build_info) {
             const auto& bi = snap_now->phon_build_info;
@@ -5146,6 +5185,23 @@ void CoreController::worker_run_github_update_check(bool manual) {
         } else {
             fw_ver = snap_now->device_state.firmware_version;
         }
+        const phon::ModelId model_id = snap_now->phon_capabilities
+            ? static_cast<phon::ModelId>(snap_now->phon_capabilities->model_id)
+            : snap_now->device_profile.model_id;
+        std::string slug;
+        if (snap_now->phon_has_build_info && !snap_now->phon_build_info.model_name.empty()) {
+            slug = resolve_phon_ota_board_slug(model_id, snap_now->phon_build_info.model_name);
+        } else {
+            slug = resolve_phon_ota_board_slug(model_id, snap_now->device_state.bluetooth_name);
+            if (slug.empty() && !snap_now->device_profile.display_name.empty() &&
+                snap_now->device_profile.model_id != phon::ModelId::Unknown) {
+                slug = resolve_phon_ota_board_slug(
+                    snap_now->device_profile.model_id, snap_now->device_profile.display_name);
+            }
+        }
+        if (!slug.empty()) {
+            fw_model_prefix = "phon-" + slug + "-";
+        }
     }
 
     GitHubReleaseChecker checker;
@@ -5154,7 +5210,7 @@ void CoreController::worker_run_github_update_check(bool manual) {
         phon_connected,
         fw_ver,
         fw_is_rel,
-        "phon-s40-");
+        fw_model_prefix);
 
     if (sum.ok) {
         std::lock_guard<std::mutex> lk(settings_mutex_);

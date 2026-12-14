@@ -1451,6 +1451,78 @@ bool run_release_readiness_features_test() {
             std::cerr << "FAIL: missing SHA256SUMS.txt entry was not rejected\n";
             return false;
         }
+
+        // Board slug resolution & multi-board GitHub Auto-OTA asset matching + mismatch rejection
+        if (resolve_phon_ota_board_slug(phon::ModelId::S40, "") != "s40" ||
+            resolve_phon_ota_board_slug(phon::ModelId::S40, "Haylou S40") != "s40" ||
+            resolve_phon_ota_board_slug(phon::ModelId::Unknown, "Haylou S40") != "s40" ||
+            resolve_phon_ota_board_slug(phon::ModelId::Unknown, "Phon-S40") != "s40" ||
+            resolve_phon_ota_board_slug(phon::ModelId::Unknown, "generic_br28") != "generic-br28" ||
+            resolve_phon_ota_board_slug(phon::ModelId::S40, "generic_br28") != "generic-br28" ||
+            resolve_phon_ota_board_slug(phon::ModelId::Unknown, "Phon Generic BR28") != "generic-br28" ||
+            resolve_phon_ota_board_slug(phon::ModelId::Unknown, "Phon-BR28") != "generic-br28" ||
+            !resolve_phon_ota_board_slug(phon::ModelId::S35, "").empty() ||
+            !resolve_phon_ota_board_slug(phon::ModelId::MoriPodsAnc, "Haylou MoriPods ANC").empty() ||
+            !resolve_phon_ota_board_slug(phon::ModelId::Unknown, "").empty() ||
+            !resolve_phon_ota_board_slug(phon::ModelId::Unknown, "Unknown").empty() ||
+            !resolve_phon_ota_board_slug(phon::ModelId::S40, "Phon-FutureBoard").empty()) {
+            std::cerr << "FAIL: resolve_phon_ota_board_slug board mapping mismatch\n";
+            return false;
+        }
+
+        const std::string fw_multi_json = R"({
+            "tag_name": "v1.2.0",
+            "name": "Phon Firmware v1.2.0",
+            "body": "Multi-board release",
+            "html_url": "https://github.com/TheBakerCat/phon-fw/releases/tag/v1.2.0",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {"name": "phon-s40-v1.2.0.phonota", "browser_download_url": "https://github.com/TheBakerCat/phon-fw/releases/download/v1.2.0/phon-s40-v1.2.0.phonota", "size": 96},
+                {"name": "phon-generic-br28-v1.2.0.phonota", "browser_download_url": "https://github.com/TheBakerCat/phon-fw/releases/download/v1.2.0/phon-generic-br28-v1.2.0.phonota", "size": 96},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/TheBakerCat/phon-fw/releases/download/v1.2.0/SHA256SUMS.txt", "size": 180}
+            ]
+        })";
+        GitHubReleaseChecker multi_checker([&](std::string_view url) -> phon::Result<std::vector<uint8_t>> {
+            auto to_bytes = [](std::string_view s) {
+                return std::vector<uint8_t>(s.begin(), s.end());
+            };
+            if (url.find("openhaylou-desktop/releases/latest") != std::string_view::npos) {
+                return phon::Result<std::vector<uint8_t>>::success(to_bytes(app_json));
+            }
+            if (url.find("phon-fw/releases/latest") != std::string_view::npos) {
+                return phon::Result<std::vector<uint8_t>>::success(to_bytes(fw_multi_json));
+            }
+            return phon::Result<std::vector<uint8_t>>::failure(phon::ErrorCode::TransportError, "404");
+        });
+
+        const auto br28_sum = multi_checker.check_for_updates("1.0.0", true, "v1.1.0", true, "phon-generic-br28-");
+        if (!br28_sum.ok || !br28_sum.fw_update.available ||
+            br28_sum.fw_update.asset_name != "phon-generic-br28-v1.2.0.phonota") {
+            std::cerr << "FAIL: Multi-board OTA did not match phon-generic-br28 asset\n";
+            return false;
+        }
+        const auto s40_sum = multi_checker.check_for_updates("1.0.0", true, "v1.1.0", true, "phon-s40-");
+        if (!s40_sum.ok || !s40_sum.fw_update.available ||
+            s40_sum.fw_update.asset_name != "phon-s40-v1.2.0.phonota") {
+            std::cerr << "FAIL: Multi-board OTA did not match phon-s40 asset\n";
+            return false;
+        }
+        const auto empty_prefix_sum = multi_checker.check_for_updates("1.0.0", true, "v1.1.0", true, "");
+        if (!empty_prefix_sum.ok || empty_prefix_sum.fw_update.available) {
+            std::cerr << "FAIL: Empty fw_model_prefix matched a .phonota asset\n";
+            return false;
+        }
+        const auto default_prefix_sum = multi_checker.check_for_updates("1.0.0", true, "v1.1.0", true);
+        if (!default_prefix_sum.ok || default_prefix_sum.fw_update.available) {
+            std::cerr << "FAIL: Default empty fw_model_prefix matched a .phonota asset\n";
+            return false;
+        }
+        const auto unknown_board_sum = multi_checker.check_for_updates("1.0.0", true, "v1.1.0", true, "phon-other-board-");
+        if (!unknown_board_sum.ok || unknown_board_sum.fw_update.available) {
+            std::cerr << "FAIL: Unmatched board prefix falsely matched a .phonota asset\n";
+            return false;
+        }
     }
 
     std::filesystem::remove_all(temp_cfg, ec);
