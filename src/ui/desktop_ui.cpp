@@ -125,6 +125,27 @@ void pop_last_utf8_codepoint(std::string& s) {
     s.erase(i);
 }
 
+size_t utf8_codepoint_length(unsigned char lead) noexcept {
+    if ((lead & 0x80u) == 0x00u) return 1;
+    if ((lead & 0xE0u) == 0xC0u) return 2;
+    if ((lead & 0xF0u) == 0xE0u) return 3;
+    if ((lead & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+std::string trim_ascii_whitespace(std::string_view sv) {
+    auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!sv.empty() && is_ws(sv.front())) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && is_ws(sv.back())) {
+        sv.remove_suffix(1);
+    }
+    return std::string(sv);
+}
+
 bool supports_smart_anc_lab(const UiSnapshot& snap) noexcept {
     if (snap.firmware_flavor != phon::FirmwareFlavor::Phon || !snap.phon_capabilities) {
         return false;
@@ -316,22 +337,26 @@ void DesktopStudioUi::draw_button(
         cairo_new_path(cr);
     }
 
-    const TextStyle ts{
-        visual == ButtonVisual::Secondary ? FontRole::SansRegular : FontRole::SansMedium,
-        13.5,
-        false,
-        0.0
-    };
-    const std::string fit_label = text_.ellipsize(label, ts, std::max(16.0, r.w - (icon.has_value() ? 34.0 : 16.0)));
-    const double text_w = text_.measure(fit_label, ts).width;
-    const double icon_space = icon.has_value() ? 22.0 : 0.0;
-    const double total_w = icon_space + text_w;
-    const double start_x = r.x + std::max(8.0, (r.w - total_w) * 0.5);
+    if (label.empty() && icon.has_value()) {
+        draw_icon(cr, *icon, r.x + (r.w - 15.0) * 0.5, r.y + (r.h - 15.0) * 0.5, 15.0, fg);
+    } else {
+        const TextStyle ts{
+            visual == ButtonVisual::Secondary ? FontRole::SansRegular : FontRole::SansMedium,
+            13.5,
+            false,
+            0.0
+        };
+        const std::string fit_label = text_.ellipsize(label, ts, std::max(16.0, r.w - (icon.has_value() ? 34.0 : 16.0)));
+        const double text_w = text_.measure(fit_label, ts).width;
+        const double icon_space = icon.has_value() ? 22.0 : 0.0;
+        const double total_w = icon_space + text_w;
+        const double start_x = r.x + std::max(8.0, (r.w - total_w) * 0.5);
 
-    if (icon.has_value()) {
-        draw_icon(cr, *icon, start_x, r.y + (r.h - 15.0) * 0.5, 15.0, fg);
+        if (icon.has_value()) {
+            draw_icon(cr, *icon, start_x, r.y + (r.h - 15.0) * 0.5, 15.0, fg);
+        }
+        text_.draw_in_row(cr, fit_label, start_x + icon_space, r.y, r.h, ts, fg);
     }
-    text_.draw_in_row(cr, fit_label, start_x + icon_space, r.y, r.h, ts, fg);
 
     register_hit(std::move(id), r, std::move(on_click));
 }
@@ -443,6 +468,8 @@ void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
     rename_box_rect_ = Rect{};
     auracast_code_box_rect_ = Rect{};
     auracast_list_rect_ = Rect{};
+    pending_tooltip_text_.clear();
+    pending_tooltip_anchor_ = Rect{};
 
     const auto snap_ptr = controller_.snapshot();
     const UiSnapshot& snap = *snap_ptr;
@@ -503,6 +530,33 @@ void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
         case NavTab::Update:
             render_update_tab(cr, content_rect, snap, p);
             break;
+    }
+
+    if (!pending_tooltip_text_.empty()) {
+        const TextStyle tt_ts{FontRole::SansRegular, 12.0, false, 0.0};
+        const double tw = text_.measure(pending_tooltip_text_, tt_ts).width + 16.0;
+        const double th = 24.0;
+        double tx = pending_tooltip_anchor_.x;
+        if (tx + tw > logical_w - 12.0) {
+            tx = std::max(12.0, logical_w - 12.0 - tw);
+        }
+        double ty = pending_tooltip_anchor_.y + pending_tooltip_anchor_.h + 6.0;
+        if (ty + th > logical_h - 12.0) {
+            ty = std::max(12.0, pending_tooltip_anchor_.y - th - 6.0);
+        }
+        const Rect tr{tx, ty, tw, th};
+        if (p.mode == ThemeMode::Light) {
+            draw_rounded_rect(cr, {tr.x, tr.y + 1.0, tr.w, tr.h}, LayoutMetrics::kBadgeRadius);
+            set_source(cr, Color::hex(0x000000, 0.06));
+            cairo_fill(cr);
+        }
+        draw_rounded_rect(cr, tr, LayoutMetrics::kBadgeRadius);
+        set_source(cr, p.mode == ThemeMode::Dark ? p.bg_raised : p.bg_card);
+        cairo_fill_preserve(cr);
+        set_source(cr, p.hairline);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        text_.draw_in_row(cr, pending_tooltip_text_, tr.x + 8.0, tr.y, tr.h, tt_ts, p.text_secondary);
     }
 }
 
@@ -777,14 +831,129 @@ void DesktopStudioUi::render_device_hero_strip(
         52.0,
         p);
 
+    // Right: Switch device button (positioned first so header title width never overlaps)
+    const Rect switch_btn{r.x + r.w - 156.0, r.y + (r.h - 36.0) * 0.5, 136.0, 36.0};
+    const bool connected = (st.connection == phon::ConnectionState::Connected);
+    const bool can_rename = connected && caps.supports_bluetooth_rename;
+    if (!can_rename && editing_name_) {
+        cancel_device_rename();
+    }
+
     const std::string title = st.bluetooth_name.empty() ? prof.display_name : st.bluetooth_name;
-    text_.draw(
-        cr,
-        title,
-        art_box.x + art_box.w + 20.0,
-        r.y + 38.0,
-        {FontRole::SansMedium, 19.0, false, 0.0},
-        p.text_primary);
+    const double title_x = art_box.x + art_box.w + 20.0;
+    const double max_title_w = std::max(120.0, switch_btn.x - 16.0 - title_x);
+
+    if (editing_name_) {
+        const double btn_size = 32.0;
+        const double btn_gap = 6.0;
+        const double input_gap = 8.0;
+        const double input_w = std::clamp(max_title_w - (input_gap + btn_size * 2.0 + btn_gap), 140.0, 320.0);
+        const Rect input_r{title_x, r.y + 13.0, input_w, 32.0};
+        rename_box_rect_ = input_r;
+
+        draw_rounded_rect(cr, input_r, 8.0);
+        set_source(cr, p.bg_page);
+        cairo_fill_preserve(cr);
+        set_source(cr, p.accent);
+        cairo_set_line_width(cr, 1.5);
+        cairo_stroke(cr);
+
+        const TextStyle edit_ts{FontRole::SansMedium, 15.5, false, 0.0};
+        const double inner_w = std::max(24.0, input_r.w - 20.0);
+        const TextMetrics dm = text_.measure(draft_name_, edit_ts);
+        const double draw_x = (dm.width > inner_w)
+            ? (input_r.x + input_r.w - 10.0 - dm.width)
+            : (input_r.x + 10.0);
+
+        cairo_save(cr);
+        cairo_rectangle(cr, input_r.x + 6.0, input_r.y + 2.0, input_r.w - 12.0, input_r.h - 4.0);
+        cairo_clip(cr);
+
+        if (name_select_all_ && !draft_name_.empty()) {
+            draw_rounded_rect(cr, {draw_x - 2.0, input_r.y + 5.0, dm.width + 4.0, input_r.h - 10.0}, 4.0);
+            set_source(cr, p.accent.with_alpha(0.24));
+            cairo_fill(cr);
+        }
+
+        if (draft_name_.empty()) {
+            text_.draw_in_row(cr, "Device name", input_r.x + 10.0, input_r.y, input_r.h, edit_ts, p.text_muted);
+        } else {
+            text_.draw_in_row(cr, draft_name_, draw_x, input_r.y, input_r.h, edit_ts, p.text_primary);
+        }
+
+        if (!name_select_all_) {
+            const double caret_x = std::clamp(draw_x + dm.width + 1.0, input_r.x + 10.0, input_r.x + input_r.w - 8.0);
+            cairo_move_to(cr, caret_x, input_r.y + 7.0);
+            cairo_line_to(cr, caret_x, input_r.y + input_r.h - 7.0);
+            set_source(cr, p.accent);
+            cairo_set_line_width(cr, 1.5);
+            cairo_stroke(cr);
+        }
+        cairo_restore(cr);
+
+        register_hit("rename_input_box", input_r, [this]() {
+            name_select_all_ = false;
+        });
+
+        const Rect save_r{input_r.x + input_r.w + input_gap, input_r.y, btn_size, btn_size};
+        draw_button(
+            cr,
+            "rename_save_btn",
+            save_r,
+            "",
+            ButtonVisual::PrimaryAccent,
+            p,
+            [this, title]() { commit_device_rename(title); },
+            IconId::Check);
+
+        const Rect cancel_r{save_r.x + btn_size + btn_gap, input_r.y, btn_size, btn_size};
+        draw_button(
+            cr,
+            "rename_cancel_btn",
+            cancel_r,
+            "",
+            ButtonVisual::Secondary,
+            p,
+            [this]() { cancel_device_rename(); },
+            IconId::Close);
+    } else {
+        const TextStyle title_ts{FontRole::SansMedium, 19.0, false, 0.0};
+        const std::string fit_title = text_.ellipsize(title, title_ts, max_title_w);
+        const TextMetrics tm = text_.measure(fit_title, title_ts);
+        const Rect title_hit_r{
+            title_x - 6.0,
+            r.y + 16.0,
+            std::min(max_title_w + 12.0, tm.width + 12.0),
+            28.0
+        };
+
+        if (can_rename && is_hovered("hero_device_title")) {
+            draw_rounded_rect(cr, title_hit_r, LayoutMetrics::kBadgeRadius);
+            set_source(cr, p.bg_raised.with_alpha(0.85));
+            cairo_fill(cr);
+
+            cairo_move_to(cr, title_x, r.y + 42.5);
+            cairo_line_to(cr, title_x + tm.width, r.y + 42.5);
+            set_source(cr, p.text_muted.with_alpha(0.7));
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+
+            pending_tooltip_text_ = "Click to rename";
+            pending_tooltip_anchor_ = title_hit_r;
+        }
+
+        text_.draw(cr, fit_title, title_x, r.y + 38.0, title_ts, p.text_primary);
+
+        if (can_rename) {
+            register_hit("hero_device_title", title_hit_r, [this, title]() {
+                editing_name_ = true;
+                name_select_all_ = true;
+                editing_auracast_code_ = false;
+                editing_eq_preset_name_ = false;
+                draft_name_ = title;
+            });
+        }
+    }
 
     // Battery pills — automatically adapts between TWS (Left / Right / Case) and Over-Ear / Open-Ear
     double pill_x = art_box.x + art_box.w + 20.0;
@@ -846,7 +1015,6 @@ void DesktopStudioUi::render_device_hero_strip(
     }
 
     // Right: Switch device button
-    const Rect switch_btn{r.x + r.w - 156.0, r.y + (r.h - 36.0) * 0.5, 136.0, 36.0};
     draw_button(
         cr,
         "hero_switch_device",
@@ -2432,62 +2600,12 @@ void DesktopStudioUi::render_devices_tab(
             });
     }
 
-    // Right Card: Audio & Connection Settings + Device Name
+    // Right Card: Audio & Connection Settings
     const Rect conn_card{r.x + half_w + gap, r.y, half_w, r.h};
     draw_card(cr, conn_card, p);
     text_.draw(cr, "Audio & connection", conn_card.x + pad, conn_card.y + 34.0, {FontRole::SansMedium, 17.0, false, 0.0}, p.text_primary);
 
     double ry = conn_card.y + 56.0;
-
-    // Clean consumer Device Name editor (no byte-limit jargon!)
-    if (caps.supports_bluetooth_rename) {
-        text_.draw(cr, "Device name", conn_card.x + pad, ry + 14.0, {FontRole::SansRegular, 13.0, false, 0.0}, p.text_secondary);
-        const Rect input_r{conn_card.x + pad, ry + 22.0, conn_card.w - 2.0 * pad - 84.0, 36.0};
-        rename_box_rect_ = input_r;
-
-        draw_rounded_rect(cr, input_r, LayoutMetrics::kControlRadius);
-        set_source(cr, p.bg_page);
-        cairo_fill_preserve(cr);
-        set_source(cr, editing_name_ ? p.accent : p.hairline);
-        cairo_set_line_width(cr, editing_name_ ? 1.5 : 1.0);
-        cairo_stroke(cr);
-
-        const std::string current_name = st.bluetooth_name.empty() ? prof.display_name : st.bluetooth_name;
-        const std::string shown = editing_name_ ? (draft_name_ + "|") : current_name;
-        text_.draw_in_row(
-            cr,
-            text_.ellipsize(shown, {FontRole::SansRegular, 13.5, false, 0.0}, input_r.w - 24.0),
-            input_r.x + 12.0, input_r.y, input_r.h,
-            {FontRole::SansRegular, 13.5, false, 0.0},
-            p.text_primary);
-
-        register_hit("rename_input_box", input_r, [this, current_name]() {
-            if (!editing_name_) {
-                editing_name_ = true;
-                editing_auracast_code_ = false;
-                draft_name_ = current_name;
-            }
-        });
-
-        draw_button(
-            cr,
-            "rename_save_btn",
-            {input_r.x + input_r.w + 8.0, ry + 22.0, 76.0, 36.0},
-            editing_name_ ? "Save" : "Edit",
-            editing_name_ ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary,
-            p,
-            [this, current_name]() {
-                if (!editing_name_) {
-                    editing_name_ = true;
-                    editing_auracast_code_ = false;
-                    draft_name_ = current_name;
-                } else {
-                    editing_name_ = false;
-                    controller_.post_rename_device(draft_name_);
-                }
-            });
-        ry += 72.0;
-    }
 
     if (caps.supports_multipoint && snap.firmware_flavor != phon::FirmwareFlavor::Phon) {
         draw_toggle_row(
@@ -3164,18 +3282,18 @@ bool DesktopStudioUi::on_mouse_down(double lx, double ly) {
     mouse_x_ = lx;
     mouse_y_ = ly;
 
-    // Defocus rename input if user clicks outside the box and save button
+    // Defocus rename input if user clicks outside the box and save/cancel buttons
     if (editing_name_ && !rename_box_rect_.contains(lx, ly)) {
-        // If clicking Save button, its own callback will commit; otherwise commit/close cleanly
-        bool clicking_save = false;
+        bool clicking_rename_ctl = false;
         for (const auto& hr : hit_regions_) {
-            if (hr.id == "rename_save_btn" && hr.rect.contains(lx, ly)) {
-                clicking_save = true;
+            if ((hr.id == "rename_save_btn" || hr.id == "rename_cancel_btn") &&
+                hr.rect.contains(lx, ly)) {
+                clicking_rename_ctl = true;
                 break;
             }
         }
-        if (!clicking_save) {
-            editing_name_ = false;
+        if (!clicking_rename_ctl) {
+            cancel_device_rename();
         }
     }
     if (editing_auracast_code_ && !auracast_code_box_rect_.contains(lx, ly)) {
@@ -3386,15 +3504,61 @@ bool DesktopStudioUi::on_text_input(std::string_view utf8_chunk) {
     if (!editing_name_) {
         return false;
     }
-    for (unsigned char ch : utf8_chunk) {
-        if (ch >= 0x20 && draft_name_.size() < 48) {
-            draft_name_.push_back(static_cast<char>(ch));
+    const auto snap = controller_.snapshot();
+    const size_t max_bytes =
+        (snap->firmware_flavor == phon::FirmwareFlavor::Phon) ? PHON_DEVICE_NAME_MAX_BYTES : 31u;
+    bool replaced_selection = false;
+    size_t i = 0;
+    while (i < utf8_chunk.size()) {
+        const auto ch = static_cast<unsigned char>(utf8_chunk[i]);
+        if (ch < 0x20u || ch == 0x7Fu) {
+            ++i;
+            continue;
         }
+        const size_t cp_len = utf8_codepoint_length(ch);
+        if (i + cp_len > utf8_chunk.size()) {
+            break;
+        }
+        if (name_select_all_ && !replaced_selection) {
+            draft_name_.clear();
+            name_select_all_ = false;
+            replaced_selection = true;
+        }
+        if (draft_name_.size() + cp_len <= max_bytes) {
+            draft_name_.append(utf8_chunk.data() + i, cp_len);
+        }
+        i += cp_len;
     }
     return true;
 }
 
-bool DesktopStudioUi::on_key_special(bool is_backspace, bool is_return, bool is_escape) {
+UiCursor DesktopStudioUi::desired_cursor() const noexcept {
+    if (editing_name_ && rename_box_rect_.contains(mouse_x_, mouse_y_)) {
+        return UiCursor::Text;
+    }
+    if (!editing_name_ && hovered_id_ == "hero_device_title") {
+        return UiCursor::Pointer;
+    }
+    return UiCursor::Default;
+}
+
+void DesktopStudioUi::commit_device_rename(std::string_view current_name) {
+    const std::string trimmed = trim_ascii_whitespace(draft_name_);
+    editing_name_ = false;
+    name_select_all_ = false;
+    draft_name_.clear();
+    if (!trimmed.empty() && trimmed != current_name) {
+        controller_.post_rename_device(trimmed);
+    }
+}
+
+void DesktopStudioUi::cancel_device_rename() {
+    editing_name_ = false;
+    name_select_all_ = false;
+    draft_name_.clear();
+}
+
+bool DesktopStudioUi::on_key_special(bool is_backspace, bool is_return, bool is_escape, bool is_deselect_nav) {
     if (editing_eq_preset_name_) {
         if (is_backspace) {
             pop_last_utf8_codepoint(draft_eq_preset_name_);
@@ -3444,17 +3608,29 @@ bool DesktopStudioUi::on_key_special(bool is_backspace, bool is_return, bool is_
     if (!editing_name_) {
         return false;
     }
+    if (is_deselect_nav && name_select_all_) {
+        name_select_all_ = false;
+        return true;
+    }
     if (is_backspace) {
-        pop_last_utf8_codepoint(draft_name_);
+        if (name_select_all_) {
+            draft_name_.clear();
+            name_select_all_ = false;
+        } else {
+            pop_last_utf8_codepoint(draft_name_);
+        }
         return true;
     }
     if (is_return) {
-        editing_name_ = false;
-        controller_.post_rename_device(draft_name_);
+        const auto snap = controller_.snapshot();
+        const std::string current_name = snap->device_state.bluetooth_name.empty()
+            ? snap->device_profile.display_name
+            : snap->device_state.bluetooth_name;
+        commit_device_rename(current_name);
         return true;
     }
     if (is_escape) {
-        editing_name_ = false;
+        cancel_device_rename();
         return true;
     }
     return false;

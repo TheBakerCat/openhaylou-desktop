@@ -24,6 +24,7 @@ enum class IconId {
     Refresh,
     RingBell,
     Check,
+    Close,
     Lock,
 };
 

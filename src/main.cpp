@@ -419,6 +419,10 @@ int main(int argc, char** argv) {
     bool mouse_captured = false;
     bool dirty = true;
     bool running = true;
+    SDL_Cursor* cursor_default = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    SDL_Cursor* cursor_pointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    SDL_Cursor* cursor_text = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
+    auto current_cursor = openhaylou::desktop::ui::UiCursor::Default;
     const Uint64 launch_ticks_ms = SDL_GetTicks();
 
     while (running) {
@@ -476,10 +480,16 @@ int main(int argc, char** argv) {
                         break;
                     case SDL_EVENT_KEY_DOWN:
                         if (app_ui.is_editing_text()) {
+                            const bool is_nav =
+                                ev.key.key == SDLK_LEFT ||
+                                ev.key.key == SDLK_RIGHT ||
+                                ev.key.key == SDLK_HOME ||
+                                ev.key.key == SDLK_END;
                             if (app_ui.on_key_special(
                                     ev.key.key == SDLK_BACKSPACE,
                                     ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER,
-                                    ev.key.key == SDLK_ESCAPE)) {
+                                    ev.key.key == SDLK_ESCAPE,
+                                    is_nav)) {
                                 dirty = true;
                             }
                         } else if (ev.key.key == SDLK_ESCAPE) {
@@ -510,6 +520,20 @@ int main(int argc, char** argv) {
                 SDL_StopTextInput(window);
             }
             text_input_active = want_text;
+        }
+
+        const auto want_cursor = app_ui.desired_cursor();
+        if (want_cursor != current_cursor) {
+            SDL_Cursor* target_cursor = cursor_default;
+            if (want_cursor == openhaylou::desktop::ui::UiCursor::Pointer && cursor_pointer) {
+                target_cursor = cursor_pointer;
+            } else if (want_cursor == openhaylou::desktop::ui::UiCursor::Text && cursor_text) {
+                target_cursor = cursor_text;
+            }
+            if (target_cursor) {
+                SDL_SetCursor(target_cursor);
+            }
+            current_cursor = want_cursor;
         }
 
         int logical_w = kDefaultLogicalWidth;
@@ -576,6 +600,15 @@ int main(int argc, char** argv) {
     }
     if (text_input_active) {
         SDL_StopTextInput(window);
+    }
+    if (cursor_default) {
+        SDL_DestroyCursor(cursor_default);
+    }
+    if (cursor_pointer) {
+        SDL_DestroyCursor(cursor_pointer);
+    }
+    if (cursor_text) {
+        SDL_DestroyCursor(cursor_text);
     }
     if (cairo_surf) {
         cairo_surface_destroy(cairo_surf);

@@ -164,6 +164,14 @@ void draw_icon(cairo_t* cr, IconId id, double x, double y, double size, const Co
             cairo_stroke(cr);
             break;
         }
+        case IconId::Close: {
+            cairo_move_to(cr, 4.2, 4.2);
+            cairo_line_to(cr, 11.8, 11.8);
+            cairo_move_to(cr, 11.8, 4.2);
+            cairo_line_to(cr, 4.2, 11.8);
+            cairo_stroke(cr);
+            break;
+        }
         case IconId::Lock: {
             cairo_new_sub_path(cr);
             cairo_arc(cr, 8.0, 6.0, 2.7, kPi, 2.0 * kPi);

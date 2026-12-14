@@ -1022,6 +1022,134 @@ bool run_stock_custom_eq_persistence_and_flavor_separation_test() {
     return true;
 }
 
+bool run_device_rename_and_inline_ui_test() {
+    openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.start(phon::ModelId::S40);
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: initial rename test start timed out\n";
+        return false;
+    }
+
+    controller.post_connect_demo_phon();
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: Phon connect timed out in rename test\n";
+        return false;
+    }
+
+    auto snap = controller.snapshot();
+    if (!snap->device_profile.capabilities.supports_bluetooth_rename) {
+        std::cerr << "FAIL: Phon DeviceRename capability was not surfaced to supports_bluetooth_rename\n";
+        return false;
+    }
+    if (snap->device_state.bluetooth_name.empty() ||
+        snap->device_state.bluetooth_name.find("(Phon)") != std::string::npos) {
+        std::cerr << "FAIL: expected hydrated Phon bluetooth_name instead of hardcoded suffix, got '"
+                  << snap->device_state.bluetooth_name << "'\n";
+        return false;
+    }
+
+    // Controller rename: trims whitespace and enforces 28-byte UTF-8 Phon cap without splitting codepoints
+    controller.post_rename_device("   Phon Studio   ");
+    if (!controller.wait_idle(10000) || controller.snapshot()->device_state.bluetooth_name != "Phon Studio") {
+        std::cerr << "FAIL: Phon trimmed rename did not persist to snapshot\n";
+        return false;
+    }
+
+    const std::string over_limit = "123456789012345678901234567\xC3\xA9"; // 27 ASCII + 2-byte UTF-8 = 29 B
+    controller.post_rename_device(over_limit);
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: Phon clamped rename timed out\n";
+        return false;
+    }
+    const std::string clamped_name = controller.snapshot()->device_state.bluetooth_name;
+    if (clamped_name.size() > PHON_DEVICE_NAME_MAX_BYTES || clamped_name != "123456789012345678901234567") {
+        std::cerr << "FAIL: Phon 28B UTF-8 clamp failed, got '" << clamped_name
+                  << "' (" << clamped_name.size() << " B)\n";
+        return false;
+    }
+
+    // Inline click-to-edit header UX verification
+    openhaylou::desktop::ui::DesktopStudioUi ui(controller);
+    ui.initialize();
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 820);
+    cairo_t* cr = cairo_create(surf);
+
+    ui.set_active_tab(openhaylou::desktop::ui::NavTab::Sound);
+    ui.render(cr, 1280.0, 820.0);
+
+    // Hover over device title -> Pointer cursor
+    ui.on_mouse_move(390.0, 106.0);
+    if (ui.desired_cursor() != openhaylou::desktop::ui::UiCursor::Pointer) {
+        std::cerr << "FAIL: expected Pointer cursor on hoverable device title\n";
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+
+    // Click title -> enters edit mode, Esc cancels
+    if (!ui.on_mouse_down(390.0, 106.0) || !ui.is_editing_text()) {
+        std::cerr << "FAIL: clicking header device title did not enter inline edit mode\n";
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+    ui.render(cr, 1280.0, 820.0);
+    if (!ui.on_key_special(false, false, true) || ui.is_editing_text()) {
+        std::cerr << "FAIL: Esc did not cancel inline device rename\n";
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+
+    // Click title again, type replacement (select-all), commit with Enter
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_mouse_down(390.0, 106.0);
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_text_input("Studio Cans");
+    ui.on_key_special(false, true, false);
+    if (ui.is_editing_text() || !controller.wait_idle(10000) ||
+        controller.snapshot()->device_state.bluetooth_name != "Studio Cans") {
+        std::cerr << "FAIL: inline Enter commit did not rename device to 'Studio Cans'\n";
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+
+    // Click title, type new name, click inline Save (check) button -> saves before blur cancels
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_mouse_down(390.0, 106.0);
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_text_input("Desk Cans");
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_mouse_down(712.0, 105.0);
+    if (ui.is_editing_text() || !controller.wait_idle(10000) ||
+        controller.snapshot()->device_state.bluetooth_name != "Desk Cans") {
+        std::cerr << "FAIL: clicking inline Save button did not commit 'Desk Cans'\n";
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+
+    // Click title, type draft, click outside -> cleanly exits edit mode without saving
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_mouse_down(390.0, 106.0);
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_text_input("Unsaved Draft");
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_mouse_down(500.0, 400.0);
+    if (ui.is_editing_text() || !controller.wait_idle(10000) ||
+        controller.snapshot()->device_state.bluetooth_name != "Desk Cans") {
+        std::cerr << "FAIL: clicking outside did not discard draft and exit edit mode\n";
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1060,9 +1188,14 @@ int main() {
         return 7;
     }
 
-    std::cout << "[desktop_stress_test] 8/8 Stock Custom EQ preset persistence & Stock/Phon UI separation...\n";
+    std::cout << "[desktop_stress_test] 8/9 Stock Custom EQ preset persistence & Stock/Phon UI separation...\n";
     if (!run_stock_custom_eq_persistence_and_flavor_separation_test()) {
         return 8;
+    }
+
+    std::cout << "[desktop_stress_test] 9/9 Phon/Stock device rename & inline header click-to-edit UX...\n";
+    if (!run_device_rename_and_inline_ui_test()) {
+        return 9;
     }
 
     std::cout << "[desktop_stress_test] ALL SUITES PASSED (0 deadlocks, 0 races, 0 UAR/UAF)\n";

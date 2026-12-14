@@ -79,14 +79,17 @@ phon::TouchGestureAction next_gesture_action(phon::TouchGestureAction cur) {
 }
 
 // Trims whitespace and clamps UTF-8 cleanly at codepoint boundaries without splitting multi-byte chars.
-std::string clamp_utf8_device_name(std::string_view raw, size_t max_bytes = 30) {
+std::string clamp_utf8_device_name(std::string_view raw, size_t max_bytes = 31) {
+    auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!raw.empty() && is_ws(raw.front())) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && is_ws(raw.back())) {
+        raw.remove_suffix(1);
+    }
     std::string trimmed(raw);
-    while (!trimmed.empty() && trimmed.front() == ' ') {
-        trimmed.erase(trimmed.begin());
-    }
-    while (!trimmed.empty() && trimmed.back() == ' ') {
-        trimmed.pop_back();
-    }
     if (trimmed.size() <= max_bytes) {
         return trimmed;
     }
@@ -95,6 +98,9 @@ std::string clamp_utf8_device_name(std::string_view raw, size_t max_bytes = 30) 
         --cut;
     }
     trimmed.resize(cut);
+    while (!trimmed.empty() && is_ws(trimmed.back())) {
+        trimmed.pop_back();
+    }
     return trimmed;
 }
 
@@ -925,7 +931,7 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.device_state.connection = (phon_client_ && phon_client_->is_connected())
             ? phon::ConnectionState::Connected
             : phon::ConnectionState::Disconnected;
-        snap.device_state.bluetooth_name = prof.display_name + " (Phon)";
+        std::string resolved_name = prof.display_name + " (Phon)";
         snap.device_state.firmware_version = worker_phon_caps_
             ? ("Phon r" + std::to_string(worker_phon_caps_->hw_rev))
             : "Phon";
@@ -937,11 +943,15 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.device_state.wind_noise_reduction = worker_phon_state_.wind_noise_cancel;
         snap.device_state.ldac_enabled = (worker_phon_state_.audio_mode == phon::PhonAudioMode::ClassicLdac);
         if (phon_client_) {
-            const auto of_snap = phon_client_->snapshot();
-            if (of_snap.has_peripheral_config) {
-                snap.peripherals = map_peripheral_to_ui(of_snap.peripheral_config);
+            const auto phon_snap = phon_client_->snapshot();
+            if (phon_snap.has_peripheral_config) {
+                snap.peripherals = map_peripheral_to_ui(phon_snap.peripheral_config);
+            }
+            if (phon_snap.has_device_name && !phon_snap.device_name.empty()) {
+                resolved_name = phon_snap.device_name;
             }
         }
+        snap.device_state.bluetooth_name = std::move(resolved_name);
         snap.device_state.wear_detection_enabled = snap.peripherals.imu_wear_enabled;
         if (snap.device_state.gestures.empty()) {
             ensure_default_gestures(snap.device_state);
@@ -2702,12 +2712,23 @@ void CoreController::post_set_auto_off_minutes(uint16_t minutes) {
 }
 
 void CoreController::post_rename_device(std::string new_name) {
-    const std::string clean = clamp_utf8_device_name(new_name);
-    if (clean.empty()) {
+    const std::string trimmed = clamp_utf8_device_name(new_name, 31);
+    if (trimmed.empty()) {
         return;
     }
-    enqueue_task([this, clean]() {
-        const auto res = client_.set_bluetooth_name(clean);
+    enqueue_task([this, trimmed]() {
+        if (worker_firmware_flavor_ == phon::FirmwareFlavor::Phon && phon_client_) {
+            const std::string phon_clean = clamp_utf8_device_name(trimmed, PHON_DEVICE_NAME_MAX_BYTES);
+            if (phon_clean.empty()) {
+                return;
+            }
+            const auto res = phon_client_->set_device_name(phon_clean);
+            worker_sync_from_phon(
+                res.ok() ? "Device name updated" : "Could not rename device",
+                !res.ok());
+            return;
+        }
+        const auto res = client_.set_bluetooth_name(trimmed);
         worker_sync_from_client(
             res.ok() ? "Device name updated" : "Could not rename device",
             !res.ok());

@@ -36,6 +36,12 @@ enum class CatalogFilter : uint8_t {
     OpenEar = 3,
 };
 
+enum class UiCursor : uint8_t {
+    Default = 0,
+    Pointer = 1,
+    Text = 2,
+};
+
 struct Rect {
     double x = 0.0;
     double y = 0.0;
@@ -68,6 +74,7 @@ public:
     [[nodiscard]] bool is_editing_text() const noexcept {
         return editing_name_ || editing_auracast_code_ || editing_eq_preset_name_;
     }
+    [[nodiscard]] UiCursor desired_cursor() const noexcept;
     void cancel_drag();
 
     // Pure snapshot-driven HiDPI vector render — never blocks on I/O or worker locks.
@@ -79,7 +86,7 @@ public:
     bool on_mouse_up(double lx, double ly);
     bool on_mouse_wheel(double dy);
     bool on_text_input(std::string_view utf8_chunk);
-    bool on_key_special(bool is_backspace, bool is_return, bool is_escape);
+    bool on_key_special(bool is_backspace, bool is_return, bool is_escape, bool is_deselect_nav = false);
 
 private:
     enum class ButtonVisual {
@@ -176,6 +183,8 @@ private:
     bool update_eq_drag(double lx, double ly);
     bool update_pro_peq_drag(double lx, double ly);
     bool update_slider_drag(double lx, bool commit);
+    void commit_device_rename(std::string_view current_name);
+    void cancel_device_rename();
 
     CoreController& controller_;
     TextEngine text_;
@@ -185,8 +194,11 @@ private:
     size_t catalog_scroll_offset_ = 0;
 
     bool editing_name_ = false;
+    bool name_select_all_ = false;
     std::string draft_name_;
     Rect rename_box_rect_{};
+    std::string pending_tooltip_text_;
+    Rect pending_tooltip_anchor_{};
 
     bool editing_auracast_code_ = false;
     uint32_t auracast_code_target_bid_ = 0;
