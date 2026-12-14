@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.openhaylou.desktop</string>
+    <key>CFBundleName</key>
+    <string>OpenHaylou</string>
+    <key>CFBundleDisplayName</key>
+    <string>OpenHaylou Studio</string>
+    <key>CFBundleVersion</key>
+    <string>@PROJECT_VERSION@</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@PROJECT_VERSION@</string>
+    <key>CFBundleExecutable</key>
+    <string>openhaylou_desktop</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>OpenHaylou uses Bluetooth to connect to your Haylou and Phon headphones for device control, firmware updates, and audio configuration.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>OpenHaylou uses Bluetooth to connect to your Haylou and Phon headphones.</string>
+</dict>
+</plist>
