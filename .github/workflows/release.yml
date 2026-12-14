@@ -244,10 +244,13 @@ jobs:
 
       - name: Extract release notes from tag
         run: |
-          git tag -l --format='%(contents)' "${{ github.ref_name }}" > release-notes.md
+          TAG="${{ github.ref_name }}"
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git tag -l --format='%(contents)' "${TAG}" > release-notes.md
           if [ ! -s release-notes.md ]; then
-            echo "## OpenHaylou Desktop ${{ github.ref_name }}" > release-notes.md
+            echo "## OpenHaylou Desktop ${TAG}" > release-notes.md
           fi
+          cat release-notes.md
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
