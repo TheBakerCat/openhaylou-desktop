@@ -47,7 +47,7 @@ test:
       curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o /tmp/sdl3.tar.gz
       mkdir -p /tmp/sdl3-src
       tar -xzf /tmp/sdl3.tar.gz -C /tmp/sdl3-src --strip-components=1
-      cmake -S /tmp/sdl3-src -B /tmp/sdl3-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_AUDIO=OFF -DSDL_CAMERA=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF -DSDL_JOYSTICK=OFF -DSDL_POWER=OFF -DSDL_SENSOR=OFF
+      cmake -S /tmp/sdl3-src -B /tmp/sdl3-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
       cmake --build /tmp/sdl3-build --parallel
       cmake --install /tmp/sdl3-build
       ldconfig

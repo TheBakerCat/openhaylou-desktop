@@ -33,13 +33,6 @@ RUN curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SD
         -DCMAKE_INSTALL_PREFIX=/usr/local \
         -DSDL_TESTS=OFF \
         -DSDL_EXAMPLES=OFF \
-        -DSDL_AUDIO=OFF \
-        -DSDL_CAMERA=OFF \
-        -DSDL_HAPTIC=OFF \
-        -DSDL_HIDAPI=OFF \
-        -DSDL_JOYSTICK=OFF \
-        -DSDL_POWER=OFF \
-        -DSDL_SENSOR=OFF \
     && cmake --build /tmp/sdl3-build --parallel \
     && cmake --install /tmp/sdl3-build \
     && rm -rf /tmp/sdl3.tar.gz /tmp/sdl3-src /tmp/sdl3-build

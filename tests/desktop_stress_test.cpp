@@ -568,11 +568,18 @@ bool run_pro_peq_studio_and_psychoacoustics_test() {
     controller.post_toggle_pro_peq_auto_preamp(true);
     controller.wait_idle(5000);
 
-    // Revert should restore saved flash state and clear ram_dirty
+    // Revert should restore saved flash state and clear ram_dirty.
+    // Anchor saved_flash_bands explicitly before adding a temporary band so slower CI runners
+    // cannot race with the background PEQ autosave timer during the preceding sub-checks.
+    controller.post_save_pro_peq_to_flash();
+    controller.wait_idle(5000);
+    const size_t saved_count = controller.snapshot()->peq_studio.total_band_count();
+    controller.post_add_pro_peq_band(3200.0f, 2.5f, phon::PhonFilterType::Peaking, dsp::PeqLayerKind::User);
+    controller.wait_idle(5000);
     controller.post_revert_pro_peq_to_saved();
     controller.wait_idle(5000);
     snap = controller.snapshot();
-    if (snap->peq_studio.total_band_count() != initial_count || snap->peq_studio.ram_dirty) {
+    if (snap->peq_studio.total_band_count() != saved_count || snap->peq_studio.ram_dirty) {
         std::cerr << "FAIL: revert did not restore saved flash bands\n";
         return false;
     }
