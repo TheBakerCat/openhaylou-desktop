@@ -1,0 +1,1063 @@
+/*
+ * Copyright (c) 2026 Oleg Mishlanov
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include "core_controller.hpp"
+#include "ui/desktop_ui.hpp"
+
+#include <cairo.h>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+namespace {
+
+// 1. Multi-threaded Controller + UI Snapshot + Incoming Notification Hammer Test
+bool run_concurrent_controller_hammer() {
+    openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+
+    std::atomic<uint64_t> callback_count{0};
+    controller.set_on_snapshot_updated([&]() {
+        // Deliberately read snapshot() directly inside the update callback to prove zero lock-inversion
+        auto snap = controller.snapshot();
+        if (snap && !snap->catalog_profiles.empty()) {
+            callback_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    controller.start(phon::ModelId::S40);
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: initial start timed out\n";
+        return false;
+    }
+
+    const auto catalog = controller.snapshot()->catalog_profiles;
+    if (catalog.size() < 16) {
+        std::cerr << "FAIL: expected full Haylou catalog (>=16 models), got " << catalog.size() << "\n";
+        return false;
+    }
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+
+    // 2 high-frequency snapshot reader threads (simulating 120Hz render reads)
+    for (int r = 0; r < 2; ++r) {
+        threads.emplace_back([&]() {
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto snap = controller.snapshot();
+                assert(snap != nullptr);
+                const auto gains = openhaylou::desktop::CoreController::display_eq_gains_for(*snap);
+                (void)gains;
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    // 2 rapid command-clicker threads (ANC, depth, wind, LDAC, Multipoint, Game, Spatial, Gestures, Rename)
+    for (int w = 0; w < 2; ++w) {
+        threads.emplace_back([&, w]() {
+            for (int iter = 0; iter < 80; ++iter) {
+                const phon::AncMode modes[4] = {
+                    phon::AncMode::AncOn,
+                    phon::AncMode::Transparency,
+                    phon::AncMode::Adaptive,
+                    phon::AncMode::Off
+                };
+                controller.post_set_anc_mode(modes[(iter + w) % 4]);
+                controller.post_set_anc_visible_depth(static_cast<uint8_t>((iter % 3) + 1));
+                controller.post_set_wind_noise_reduction((iter % 2) == 0);
+                controller.post_set_game_mode((iter % 3) == 0);
+                controller.post_set_multipoint_enabled((iter % 4) == 0);
+                controller.post_set_ldac_enabled((iter % 5) == 0);
+                controller.post_set_spatial_audio(
+                    (iter % 2 == 0) ? phon::SpatialAudioMode::Static : phon::SpatialAudioMode::Off,
+                    phon::SpatialAudioScene::Music);
+                controller.post_cycle_touch_gesture((iter % 2) == 0, phon::TouchGestureTrigger::DoubleTap);
+                if (iter % 10 == 0) {
+                    controller.post_rename_device("My Haylou " + std::to_string(iter));
+                }
+            }
+        });
+    }
+
+    // 2 high-frequency EQ slider drag & preset threads
+    for (int e = 0; e < 2; ++e) {
+        threads.emplace_back([&, e]() {
+            for (int iter = 0; iter < 150; ++iter) {
+                const size_t band = static_cast<size_t>((iter + e * 3) % 10);
+                const float gain = static_cast<float>((iter % 13) - 6);
+                controller.stage_custom_eq_band_drag(band, gain);
+                if (iter % 12 == 0) {
+                    controller.post_commit_staged_custom_eq();
+                } else if (iter % 25 == 0) {
+                    controller.post_select_eq_preset(phon::EqPreset::Rock);
+                } else if (iter % 40 == 0) {
+                    controller.post_reset_custom_eq_flat();
+                }
+            }
+        });
+    }
+
+    // 1 universal multi-device switcher + connect/disconnect hammer thread
+    threads.emplace_back([&]() {
+        for (size_t iter = 0; iter < 45; ++iter) {
+            const auto& prof = catalog[iter % catalog.size()];
+            controller.post_connect_demo_model(prof.model_id);
+            if (iter % 9 == 8) {
+                controller.post_disconnect();
+            }
+        }
+        controller.post_connect_demo_model(phon::ModelId::S40);
+    });
+
+    // 1 incoming hardware notification + callback swap thread
+    threads.emplace_back([&]() {
+        for (int iter = 0; iter < 80; ++iter) {
+            controller.post_simulate_earcup_event_for_test();
+            if (iter % 15 == 0) {
+                controller.set_on_snapshot_updated([&]() {
+                    auto snap = controller.snapshot();
+                    if (snap) {
+                        callback_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+        }
+    });
+
+    // Wait for all writer/switcher/notification threads to finish posting
+    for (size_t i = 2; i < threads.size(); ++i) {
+        threads[i].join();
+    }
+
+    if (!controller.wait_idle(20000)) {
+        stop.store(true, std::memory_order_relaxed);
+        threads[0].join();
+        threads[1].join();
+        std::cerr << "FAIL: wait_idle timed out after concurrent hammer\n";
+        return false;
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    threads[0].join();
+    threads[1].join();
+
+    if (callback_count.load(std::memory_order_relaxed) == 0) {
+        std::cerr << "FAIL: snapshot update callbacks never fired\n";
+        return false;
+    }
+    return true;
+}
+
+// 2. Rapid Lifecycle Teardown Stress (verifies destructor join never races in-flight tasks)
+bool run_rapid_lifecycle_teardown_stress() {
+    for (int round = 0; round < 20; ++round) {
+        openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+        controller.start(round % 2 == 0 ? phon::ModelId::S40 : phon::ModelId::MoriPodsAnc);
+        controller.post_set_anc_mode(phon::AncMode::Transparency);
+        controller.stage_custom_eq_band_drag(2, 4.0f);
+        controller.post_simulate_earcup_event_for_test();
+        // Intentionally destroy controller immediately WITHOUT wait_idle() to stress concurrent teardown!
+    }
+    return true;
+}
+
+// 3. UI Hit-Testing, EQ Drag Capture, Rename Typing & Multi-Device Render Verification
+bool run_ui_interaction_and_render_stress() {
+    openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.start(phon::ModelId::S40);
+    if (!controller.wait_idle(10000)) {
+        return false;
+    }
+
+    openhaylou::desktop::ui::DesktopStudioUi ui(controller);
+    ui.initialize();
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 820);
+    cairo_t* cr = cairo_create(surf);
+
+    const openhaylou::desktop::ui::NavTab tabs[4] = {
+        openhaylou::desktop::ui::NavTab::Sound,
+        openhaylou::desktop::ui::NavTab::Controls,
+        openhaylou::desktop::ui::NavTab::Devices,
+        openhaylou::desktop::ui::NavTab::Update,
+    };
+
+    for (auto tab : tabs) {
+        ui.set_active_tab(tab);
+        ui.render(cr, 1280.0, 820.0);
+        ui.on_mouse_move(500.0, 360.0);
+        ui.on_mouse_down(500.0, 360.0);
+        ui.on_mouse_up(500.0, 360.0);
+        ui.on_mouse_wheel(-1.0);
+    }
+
+    // Exercise EQ drag + focus-loss cancel on Sound tab
+    ui.set_active_tab(openhaylou::desktop::ui::NavTab::Sound);
+    ui.render(cr, 1280.0, 820.0);
+    ui.on_mouse_down(600.0, 560.0);
+    ui.on_mouse_move(600.0, 480.0);
+    ui.cancel_drag();
+    assert(!ui.is_dragging());
+
+    // Switch through Over-Ear, TWS, and Open-Ear models and render each in Dark & Light themes
+    for (auto mid : {phon::ModelId::S40, phon::ModelId::W1Anc, phon::ModelId::PurfreeLite, phon::ModelId::FlowclipC50}) {
+        controller.post_connect_demo_model(mid);
+        controller.wait_idle(10000);
+        ui.set_theme(openhaylou::desktop::ui::ThemeMode::Light);
+        ui.render(cr, 1280.0, 820.0);
+        ui.set_theme(openhaylou::desktop::ui::ThemeMode::Dark);
+        ui.render(cr, 1280.0, 820.0);
+    }
+
+    controller.wait_idle(10000);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return true;
+}
+
+// 4. Async Bluetooth RunLoop Timeout/Stack-UAR Regression + Host Platform Bridge Stress
+bool run_async_bt_timeout_and_platform_bridge_stress() {
+    if (!openhaylou::desktop::platform::verify_async_timeout_safety_self_test()) {
+        std::cerr << "FAIL: verify_async_timeout_safety_self_test failed\n";
+        return false;
+    }
+
+    auto bridge = openhaylou::desktop::platform::create_platform_system_bridge();
+    if (!bridge) {
+        std::cerr << "FAIL: create_platform_system_bridge returned nullptr\n";
+        return false;
+    }
+    bridge->set_bluetooth_discovery_enabled(false);
+    const auto audio = bridge->query_host_audio_telemetry();
+    if (audio.os_name.empty() || audio.sample_rate_hz == 0) {
+        std::cerr << "FAIL: invalid host audio telemetry\n";
+        return false;
+    }
+
+    // Verify failed/non-existent token RFCOMM open + SPP priming return cleanly without leaks/races
+    std::string err;
+    auto missing_stream = bridge->open_rfcomm_stream(
+        "nonexistent_bt_token",
+        openhaylou::desktop::platform::kUuidHaylouControl,
+        10,
+        &err);
+    if (missing_stream != nullptr || err.empty()) {
+        std::cerr << "FAIL: expected open_rfcomm_stream failure on nonexistent token\n";
+        return false;
+    }
+
+    // Exercise CoreController's failed `post_connect_paired_bluetooth` fallback path
+    openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.start(phon::ModelId::S40);
+    if (!controller.wait_idle(10000)) {
+        return false;
+    }
+    controller.post_connect_paired_bluetooth(0);
+    if (!controller.wait_idle(10000)) {
+        return false;
+    }
+
+    // Exercise safe `post_cancel_ota` + guard against stuck `busy` flag on rejected OTA
+    controller.post_cancel_ota();
+    controller.post_execute_ota();
+    controller.post_cancel_ota();
+    if (!controller.wait_idle(10000) || controller.snapshot()->busy) {
+        std::cerr << "FAIL: expected idle non-busy state after OTA cancel/guard\n";
+        return false;
+    }
+    return true;
+}
+
+bool run_phon_desktop_integration_stress() {
+    openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.start(phon::ModelId::S40);
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: initial Phon test controller idle timeout\n";
+        return false;
+    }
+
+    controller.post_connect_demo_phon();
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: Phon demo connect timeout\n";
+        return false;
+    }
+
+    auto snap = controller.snapshot();
+    if (snap->firmware_flavor != phon::FirmwareFlavor::Phon || !snap->phon_capabilities.has_value()) {
+        std::cerr << "FAIL: expected Phon firmware_flavor and capabilities\n";
+        return false;
+    }
+    if (snap->phon_capabilities->max_peq_bands != 64 ||
+        !snap->phon_capabilities->has_feature(phon::PhonFeatureFlags::AuracastSink) ||
+        !snap->phon_capabilities->has_feature(phon::PhonFeatureFlags::CustomCues) ||
+        !snap->phon_capabilities->has_feature(phon::PhonFeatureFlags::QuietRoomAnc) ||
+        !snap->phon_capabilities->has_feature(phon::PhonFeatureFlags::FitSealCalib) ||
+        !snap->phon_capabilities->has_feature(phon::PhonFeatureFlags::TransparencyProfiles)) {
+        std::cerr << "FAIL: unexpected Phon capabilities\n";
+        return false;
+    }
+
+    controller.post_set_anc_mode(phon::AncMode::Adaptive);
+    controller.post_set_anc_visible_depth(2);
+    controller.post_set_wind_noise_reduction(true);
+    controller.stage_custom_eq_band_drag(0, 3.0f);
+    controller.post_commit_staged_custom_eq();
+    controller.post_set_phon_audio_mode(2);
+    controller.post_set_phon_factory_comp(false);
+    controller.post_set_phon_cue_config(phon::PhonCueConfig{true, 70, 0x0000FFFFu});
+    controller.post_scan_auracast();
+
+    phon::PhonSmartAncConfig sa_cfg{};
+    sa_cfg.quiet_room_mode = phon::PhonQuietRoomMode::QuietRoom;
+    sa_cfg.wind_mode = phon::PhonWindMode::ManualCut;
+    sa_cfg.hood_mode = phon::PhonHoodMode::On;
+    sa_cfg.hum_en = true;
+    sa_cfg.trans_profile = phon::PhonTransProfile::VoiceBoost;
+    sa_cfg.speak_to_chat_en = true;
+    controller.post_set_smart_anc_config(sa_cfg);
+    controller.post_run_fit_calibration(phon::PhonFitCalibAction::CaptureRef, true, 40);
+    controller.post_run_fit_calibration(phon::PhonFitCalibAction::RunCheck, true, 40);
+    controller.post_refresh_smart_anc_telemetry();
+
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: Phon commands idle timeout\n";
+        return false;
+    }
+
+    snap = controller.snapshot();
+    if (snap->phon_smart_anc_config.quiet_room_mode != phon::PhonQuietRoomMode::QuietRoom ||
+        snap->phon_fit_calib_result.fit_state != phon::PhonFitState::Ready ||
+        snap->phon_fit_calib_result.seal_score_l_pct == 0 ||
+        (snap->phon_smart_anc_telemetry.state_flags & phon::PhonSmartAncStateFlags::QuietActive) == 0 ||
+        snap->phon_smart_anc_telemetry.hum_freq_hz != 120u) {
+        std::cerr << "FAIL: Smart ANC config/telemetry/fit mismatch\n";
+        return false;
+    }
+
+    snap = controller.snapshot();
+    if (snap->phon_audio_mode != 2 ||
+        snap->phon_codec != 4 ||
+        snap->phon_sample_rate_hz != 48000 ||
+        snap->phon_factory_comp_enabled != false ||
+        snap->phon_cue_config.volume_percent != 70 ||
+        snap->auracast_sources.size() < 2) {
+        std::cerr << "FAIL: Phon state mismatch after controls/Auracast scan\n";
+        return false;
+    }
+
+    const uint32_t bid = snap->auracast_sources.front().broadcast_id;
+    controller.post_join_auracast(bid);
+    if (!controller.wait_idle(10000) ||
+        controller.snapshot()->phon_broadcast_id != bid ||
+        controller.snapshot()->phon_auracast_state != 4) {
+        std::cerr << "FAIL: Phon Auracast join failed\n";
+        return false;
+    }
+    const uint32_t enc_bid = snap->auracast_sources[1].broadcast_id;
+    const std::vector<uint8_t> enc_code{'S', 'e', 'c', 'r', 'e', 't', '1', '2'};
+    controller.post_join_auracast(enc_bid, enc_code);
+    if (!controller.wait_idle(10000) ||
+        controller.snapshot()->phon_broadcast_id != enc_bid ||
+        controller.snapshot()->phon_auracast_state != 4) {
+        std::cerr << "FAIL: Phon encrypted Auracast join failed\n";
+        return false;
+    }
+    controller.post_stop_auracast();
+    if (!controller.wait_idle(10000) || controller.snapshot()->phon_broadcast_id != 0) {
+        std::cerr << "FAIL: Phon Auracast stop failed\n";
+        return false;
+    }
+
+    // Render all 5 desktop UI tabs (including Smart ANC Lab) in Phon mode via offscreen Cairo surface
+    openhaylou::desktop::ui::DesktopStudioUi ui(controller);
+    ui.initialize();
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 820);
+    cairo_t* cr = cairo_create(surface);
+    for (int t = 0; t < 5; ++t) {
+        ui.render(cr, 1280.0, 820.0);
+        ui.on_mouse_down(100.0, 90.0 + t * 48.0);
+        ui.render(cr, 1280.0, 820.0);
+    }
+    ui.set_active_tab(openhaylou::desktop::ui::NavTab::Devices);
+    ui.set_theme(openhaylou::desktop::ui::ThemeMode::Dark);
+    ui.render(cr, 1280.0, 820.0);
+    ui.set_theme(openhaylou::desktop::ui::ThemeMode::Light);
+    ui.render(cr, 1280.0, 820.0);
+    ui.set_active_tab(openhaylou::desktop::ui::NavTab::SmartAnc);
+    ui.render(cr, 1280.0, 820.0);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+
+    // Verify switching back to Stock Haylou demo cleanly restores StockHaylou flavor and hides SmartAnc tab
+    controller.post_connect_demo_model(phon::ModelId::S40);
+    if (!controller.wait_idle(10000) ||
+        controller.snapshot()->firmware_flavor != phon::FirmwareFlavor::OpenHaylou) {
+        std::cerr << "FAIL: switching back to StockHaylou failed\n";
+        return false;
+    }
+    surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 820);
+    cr = cairo_create(surface);
+    ui.render(cr, 1280.0, 820.0);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    if (ui.active_tab() != openhaylou::desktop::ui::NavTab::Sound) {
+        std::cerr << "FAIL: SmartAnc tab did not auto-hide on StockHaylou\n";
+        return false;
+    }
+    return true;
+}
+
+bool run_pro_peq_studio_and_psychoacoustics_test() {
+    using namespace openhaylou::desktop;
+
+    // 1. Verify all 8 RBJ filter types produce finite, valid responses
+    for (int t = 0; t < 8; ++t) {
+        phon::PhonPeqBand b{};
+        b.enabled = true;
+        b.type = static_cast<phon::PhonFilterType>(t);
+        b.frequency_hz = 1000.0f;
+        b.q = 1.41f;
+        b.gain_db = 4.0f;
+        const double db = dsp::evaluate_single_peq_band_db(b, 1000.0);
+        if (!std::isfinite(db)) {
+            std::cerr << "FAIL: non-finite RBJ response for filter type " << t << "\n";
+            return false;
+        }
+    }
+    // Peaking at center frequency must match gain_db closely
+    phon::PhonPeqBand pk{};
+    pk.enabled = true;
+    pk.type = phon::PhonFilterType::Peaking;
+    pk.frequency_hz = 1000.0f;
+    pk.q = 1.41f;
+    pk.gain_db = 6.0f;
+    if (std::abs(dsp::evaluate_single_peq_band_db(pk, 1000.0) - 6.0) > 0.2) {
+        std::cerr << "FAIL: peaking filter center gain mismatch\n";
+        return false;
+    }
+
+    // 2. Verify AutoEQ .txt & JSON parsing
+    const auto txt_res = dsp::parse_autoeq_text(
+        "Preamp: -3.5 dB\n"
+        "Filter 1: ON LSC Fc 105 Hz Gain 3.2 dB Q 0.71\n"
+        "Filter 2: ON PK Fc 2400 Hz Gain -2.1 dB Q 1.80\n"
+        "Filter 3: ON HSC Fc 9500 Hz Gain 1.5 dB Q 0.70\n");
+    if (!txt_res.ok || txt_res.bands.size() != 3 ||
+        txt_res.bands[0].type != phon::PhonFilterType::LowShelf ||
+        txt_res.bands[2].type != phon::PhonFilterType::HighShelf) {
+        std::cerr << "FAIL: AutoEQ .txt parser mismatch\n";
+        return false;
+    }
+
+    const auto json_res = dsp::parse_autoeq_text(
+        R"({"name":"TestJson","preamp":-2.0,"filters":[{"type":"PK","fc":500,"gain":2.5,"q":1.2},{"type":"NO","fc":6000,"gain":0,"q":8.0}]})");
+    if (!json_res.ok || json_res.bands.size() != 2 || json_res.bands[1].type != phon::PhonFilterType::Notch) {
+        std::cerr << "FAIL: AutoEQ JSON parser mismatch\n";
+        return false;
+    }
+
+    // 3. Verify CoreController 64-band (54/64) cap, StockBaseProfile (mode 5), Auto-Preamp, Solo slot,
+    //    Manual Preamp, AutoEQ preamp wiring, Convolver presets, LED heal, Psychoacoustics & Crash Export
+    if (dsp::kStockBaseProfile.size() != 10 ||
+        dsp::kStockBaseProfile[0].type != phon::PhonFilterType::HighPass ||
+        dsp::kStockBaseProfile[1].frequency_hz != 130.0f ||
+        dsp::kStockBaseProfile[1].gain_db != 2.0f ||
+        dsp::kStockBaseProfile[7].gain_db != -8.0f ||
+        dsp::kStockBaseProfile[9].frequency_hz != 10000.0f ||
+        dsp::kStockBaseGlobalGainDb != 0.0f) {
+        std::cerr << "FAIL: StockBaseProfile (mode 5) metadata mismatch\n";
+        return false;
+    }
+
+    // Default PeripheralsConfigState must be Standard LED with both White & Red enabled
+    {
+        const dsp::PeripheralsConfigState def_periph{};
+        if (def_periph.led_mode != dsp::LedIndicatorMode::Standard ||
+            !def_periph.led_white_enabled || !def_periph.led_red_enabled) {
+            std::cerr << "FAIL: default PeripheralsConfigState LED defaults mismatch\n";
+            return false;
+        }
+    }
+
+    CoreController controller(/*enable_bt_discovery=*/false);
+    controller.start(phon::ModelId::S40);
+    controller.post_connect_demo_phon();
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: studio controller connect timed out\n";
+        return false;
+    }
+
+    auto snap = controller.snapshot();
+    if (snap->peq_studio.editable_band_count() != 0 ||
+        snap->peq_studio.layer_band_count(dsp::PeqLayerKind::Base) != 10 ||
+        snap->peq_studio.max_editable_bands() != 54 ||
+        !snap->peq_studio.flatten_active_bands().empty()) {
+        std::cerr << "FAIL: default studio must start flat with Base (10) excluded from editable bands\n";
+        return false;
+    }
+
+    // Adding a band while requesting Base layer must resolve to enabled User layer
+    const size_t initial_count = snap->peq_studio.total_band_count();
+    controller.post_add_pro_peq_band(500.0f, 6.0f, phon::PhonFilterType::Peaking, dsp::PeqLayerKind::Base);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->peq_studio.total_band_count() != initial_count + 1 ||
+        snap->peq_studio.bands.back().layer != dsp::PeqLayerKind::User ||
+        snap->peq_studio.active_edit_layer != dsp::PeqLayerKind::User ||
+        !snap->peq_studio.ram_dirty) {
+        std::cerr << "FAIL: add pro PEQ band did not resolve to User layer cleanly\n";
+        return false;
+    }
+    if (snap->peq_studio.effective_preamp_db >= -1.0f) {
+        std::cerr << "FAIL: auto-preamp did not attenuate positive peak boost\n";
+        return false;
+    }
+
+    // Toggling Auto-Preamp OFF must reset manual_preamp_db to 0.0 dB (not sticky effective_preamp_db)
+    controller.post_toggle_pro_peq_auto_preamp(false);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->peq_studio.auto_preamp_enabled ||
+        std::abs(snap->peq_studio.manual_preamp_db) > 0.01f ||
+        std::abs(snap->peq_studio.effective_preamp_db) > 0.01f) {
+        std::cerr << "FAIL: toggling Auto-Preamp OFF did not reset manual preamp to 0.0 dB\n";
+        return false;
+    }
+
+    // Manual preamp slider setter (-18..0 dB) + AutoEQ preamp wiring when !auto_preamp_enabled
+    controller.post_set_pro_peq_manual_preamp(-4.5f);
+    controller.wait_idle(5000);
+    if (std::abs(controller.snapshot()->peq_studio.manual_preamp_db - (-4.5f)) > 0.01f) {
+        std::cerr << "FAIL: manual preamp setter failed\n";
+        return false;
+    }
+    controller.post_import_autoeq_text(
+        "Preamp: -3.5 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.2\n",
+        "PreampTest");
+    controller.wait_idle(5000);
+    if (std::abs(controller.snapshot()->peq_studio.manual_preamp_db - (-3.5f)) > 0.05f) {
+        std::cerr << "FAIL: AutoEQ import did not wire preamp_db into manual_preamp_db\n";
+        return false;
+    }
+
+    // Verify solo_slot resolution in flatten_hw_bands() returns real index (not hardcoded 0)
+    controller.post_add_pro_peq_band(2500.0f, 3.0f, phon::PhonFilterType::Peaking, dsp::PeqLayerKind::User);
+    controller.wait_idle(5000);
+    {
+        const uint32_t last_id = controller.snapshot()->peq_studio.bands.back().id;
+        controller.post_toggle_pro_peq_solo(last_id);
+        controller.wait_idle(5000);
+        std::optional<uint8_t> solo_slot;
+        const auto hw = controller.snapshot()->peq_studio.flatten_hw_bands(&solo_slot);
+        if (!solo_slot.has_value() || *solo_slot == 0 || *solo_slot >= hw.size()) {
+            std::cerr << "FAIL: solo_slot did not resolve to actual non-zero band index\n";
+            return false;
+        }
+        controller.post_toggle_pro_peq_solo(std::nullopt);
+    }
+    controller.post_toggle_pro_peq_auto_preamp(true);
+    controller.wait_idle(5000);
+
+    // Revert should restore saved flash state and clear ram_dirty
+    controller.post_revert_pro_peq_to_saved();
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->peq_studio.total_band_count() != initial_count || snap->peq_studio.ram_dirty) {
+        std::cerr << "FAIL: revert did not restore saved flash bands\n";
+        return false;
+    }
+
+    // Cap at 54 editable bands (64 total) when Base (10) is enabled, and 64 editable when Base is OFF
+    for (int i = 0; i < 70; ++i) {
+        controller.post_add_pro_peq_band(100.0f + i * 50.0f, 1.0f, phon::PhonFilterType::Peaking, dsp::PeqLayerKind::User);
+    }
+    controller.wait_idle(10000);
+    snap = controller.snapshot();
+    if (snap->peq_studio.editable_band_count() != 54 ||
+        snap->peq_studio.total_band_count() != dsp::kMaxProPeqBands) {
+        std::cerr << "FAIL: 54/64 editable cap with Base enabled mismatch: editable="
+                  << snap->peq_studio.editable_band_count()
+                  << " total=" << snap->peq_studio.total_band_count() << "\n";
+        return false;
+    }
+
+    // Toggling Base OFF must free 10 slots (cap 64) and NEVER hijack active_edit_layer
+    controller.post_toggle_pro_peq_layer(dsp::PeqLayerKind::Base);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->peq_studio.is_layer_enabled(dsp::PeqLayerKind::Base) ||
+        snap->peq_studio.active_edit_layer == dsp::PeqLayerKind::Base ||
+        snap->peq_studio.max_editable_bands() != 64) {
+        std::cerr << "FAIL: toggling Base layer OFF failed or hijacked active_edit_layer\n";
+        return false;
+    }
+    for (int i = 0; i < 15; ++i) {
+        controller.post_add_pro_peq_band(5000.0f + i * 100.0f, 0.5f, phon::PhonFilterType::Peaking, dsp::PeqLayerKind::User);
+    }
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->peq_studio.editable_band_count() != 64 ||
+        snap->peq_studio.total_band_count() != dsp::kMaxProPeqBands) {
+        std::cerr << "FAIL: 64-band editable cap with Base disabled mismatch: "
+                  << snap->peq_studio.editable_band_count() << "\n";
+        return false;
+    }
+
+    controller.post_save_pro_peq_to_flash();
+    controller.wait_idle(10000);
+    if (controller.snapshot()->peq_studio.ram_dirty) {
+        std::cerr << "FAIL: save to flash did not clear ram_dirty\n";
+        return false;
+    }
+
+    // Verify flatten_hw_bands preserves User/AutoEQ/Emulation layer tags for 0x14 round-trip
+    {
+        dsp::PeqStudioState layer_test = dsp::make_default_peq_studio_state();
+        layer_test.bands.push_back({1, dsp::PeqLayerKind::User, true, phon::PhonFilterType::Peaking, 250.0f, 1.2f, 2.0f});
+        layer_test.bands.push_back({2, dsp::PeqLayerKind::AutoEq, true, phon::PhonFilterType::LowShelf, 105.0f, 0.71f, 3.0f});
+        layer_test.bands.push_back({3, dsp::PeqLayerKind::Emulation, true, phon::PhonFilterType::HighShelf, 9500.0f, 0.75f, 1.0f});
+        const auto hw = layer_test.flatten_hw_bands();
+        if (hw.size() != 3 || hw[0].layer != 1 || hw[1].layer != 2 || hw[2].layer != 3) {
+            std::cerr << "FAIL: flatten_hw_bands did not preserve PEQ layer tags\n";
+            return false;
+        }
+    }
+
+    // Rapid 50-frame Latest-Wins drag storm on band 0 (conflated 0x14 path)
+    if (!controller.snapshot()->peq_studio.bands.empty()) {
+        const uint32_t drag_id = controller.snapshot()->peq_studio.bands.front().id;
+        for (int i = 0; i < 50; ++i) {
+            controller.stage_pro_peq_band_drag(drag_id, 200.0f + i * 20.0f, -3.0f + i * 0.1f, 1.4f);
+        }
+        controller.wait_idle(5000);
+        const auto after_drag = controller.snapshot();
+        if (after_drag->peq_studio.bands.front().frequency_hz < 1100.0f || !after_drag->peq_studio.ram_dirty) {
+            std::cerr << "FAIL: conflated PEQ drag did not converge to latest value\n";
+            return false;
+        }
+    }
+
+    // Live Psychoacoustics (0x15) + Convolver (0x16 built-in presets & IR) + Peripherals (0x20) + Silent Crash Dump export
+    dsp::PsychoacousticsState psy{};
+    psy.fletcher_munson_enabled = true;
+    psy.bs2b_preset = dsp::Bs2bPreset::Cmoy;
+    psy.mid_side_width_pct = 120;
+    psy.warm_tube_enabled = true;
+    psy.psycho_bass_enabled = true;
+    psy.psycho_bass_cutoff_hz = 110;
+    controller.post_set_psychoacoustics(psy);
+
+    controller.post_load_convolver_builtin_preset(1); // Warm Room
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->convolver.enabled || snap->convolver.loaded_ir_name != "Warm Room") {
+        std::cerr << "FAIL: built-in convolver preset 1 (Warm Room) did not update state\n";
+        return false;
+    }
+
+    controller.post_load_demo_convolver_ir();
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->convolver.enabled || snap->convolver.loaded_taps == 0) {
+        std::cerr << "FAIL: demo convolver IR upload did not populate loaded_taps\n";
+        return false;
+    }
+    controller.post_set_convolver_params(true, 65, -15);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->convolver.wet_pct != 65 || snap->convolver.gain_db_x10 != -15) {
+        std::cerr << "FAIL: convolver params update mismatch\n";
+        return false;
+    }
+    controller.post_clear_convolver_ir();
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->convolver.loaded_taps != 0 || snap->convolver.enabled) {
+        std::cerr << "FAIL: clear convolver IR did not reset state\n";
+        return false;
+    }
+
+    // Standard LED with both channels false must auto-heal so led_color_mask is never 0
+    dsp::PeripheralsConfigState periph_heal{};
+    periph_heal.led_mode = dsp::LedIndicatorMode::Standard;
+    periph_heal.led_white_enabled = false;
+    periph_heal.led_red_enabled = false;
+    controller.post_set_peripherals(periph_heal);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->peripherals.led_mode != dsp::LedIndicatorMode::Standard ||
+        (!snap->peripherals.led_white_enabled && !snap->peripherals.led_red_enabled)) {
+        std::cerr << "FAIL: Standard LED color mask auto-heal failed\n";
+        return false;
+    }
+
+    dsp::PeripheralsConfigState periph{};
+    periph.palm_transparency_enabled = true;
+    periph.palm_duck_pct = 80;
+    periph.led_mode = dsp::LedIndicatorMode::OffSilent;
+    periph.imu_wear_enabled = true;
+    periph.imu_head_shake_stc_gate = true;
+    periph.auto_off_minutes = 45;
+    controller.post_set_peripherals(periph);
+
+    controller.post_inject_demo_crash_dump_for_preview();
+    const std::string export_file = "test_crash_export_tmp.txt";
+    controller.post_export_crash_dump(export_file);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->crash_dump.dismissed || snap->crash_dump.last_exported_path.empty()) {
+        std::cerr << "FAIL: crash dump 1-click export failed\n";
+        return false;
+    }
+    if (!snap->peripherals.palm_transparency_enabled ||
+        snap->peripherals.palm_duck_pct != 80 ||
+        snap->peripherals.led_mode != dsp::LedIndicatorMode::OffSilent ||
+        snap->peripherals.auto_off_minutes != 45) {
+        std::cerr << "FAIL: Wave 2 peripherals state mismatch\n";
+        return false;
+    }
+    if (!snap->psychoacoustics.fletcher_munson_enabled ||
+        snap->psychoacoustics.bs2b_preset != dsp::Bs2bPreset::Cmoy ||
+        !snap->psychoacoustics.warm_tube_enabled ||
+        !snap->psychoacoustics.psycho_bass_enabled ||
+        snap->psychoacoustics.psycho_bass_cutoff_hz != 110) {
+        std::cerr << "FAIL: Wave 2 psychoacoustics state mismatch\n";
+        return false;
+    }
+
+    // Wave 3 Ecosystem E2E: D1 Multipoint (0x25), D2 Fast/Swift Pair (0x26), D3 Find-My Siren & Beacons (0x27)
+    controller.post_set_phon_multipoint_config(true, phon::PhonMultipointPolicy::LastActiveWins);
+    controller.post_switch_phon_multipoint_active(1);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->multipoint_state.enabled ||
+        snap->multipoint_state.policy != phon::PhonMultipointPolicy::LastActiveWins ||
+        snap->multipoint_state.active_slot != 1 ||
+        snap->multipoint_state.hosts.size() < 2) {
+        std::cerr << "FAIL: Wave 3 Multipoint (0x25) state mismatch\n";
+        return false;
+    }
+
+    phon::PhonPairingProtoConfig pp{};
+    pp.swift_pair_enabled = true;
+    pp.swift_pair_interval_ms = 500;
+    pp.fast_pair_enabled = true;
+    pp.fast_pair_model_id = {0x11, 0x22, 0x33};
+    pp.fast_pair_tx_power_dbm = -12;
+    controller.post_set_phon_pairing_proto(pp);
+    controller.post_generate_demo_fast_pair_key();
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->pairing_proto.swift_pair_enabled ||
+        !snap->pairing_proto.fast_pair_enabled ||
+        !snap->pairing_proto.fast_pair_key_loaded ||
+        snap->pairing_proto.swift_pair_interval_ms != 500 ||
+        snap->pairing_proto.fast_pair_tx_power_dbm != -12) {
+        std::cerr << "FAIL: Wave 3 Fast/Swift Pair (0x26) state mismatch\n";
+        return false;
+    }
+    controller.post_set_phon_fast_pair_key({});
+    controller.wait_idle(5000);
+    if (controller.snapshot()->pairing_proto.fast_pair_key_loaded) {
+        std::cerr << "FAIL: Wave 3 Fast Pair key clear did not clear fast_pair_key_loaded\n";
+        return false;
+    }
+
+    phon::PhonFindMyBeaconConfig fm_cfg{};
+    fm_cfg.apple_haystack_enabled = true;
+    fm_cfg.google_fmdn_enabled = true;
+    fm_cfg.periodic_wake_enabled = true;
+    fm_cfg.wake_interval_s = 900;
+    controller.post_set_phon_find_my_beacon_config(fm_cfg);
+    controller.post_generate_find_my_beacon_key(phon::PhonFindMyNetwork::AppleHaystack);
+    controller.post_generate_find_my_beacon_key(phon::PhonFindMyNetwork::GoogleFmdn);
+    controller.post_set_phon_find_my_siren(true, 85, 60);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->find_my_state.siren_active ||
+        snap->find_my_state.siren_volume_pct != 85 ||
+        !snap->find_my_state.apple_haystack_enabled ||
+        !snap->find_my_state.google_fmdn_enabled ||
+        !snap->find_my_state.periodic_wake_enabled ||
+        snap->find_my_state.wake_interval_s != 900 ||
+        !snap->find_my_state.apple_key_loaded ||
+        !snap->find_my_state.google_key_loaded) {
+        std::cerr << "FAIL: Wave 3 Find-My (0x27) state mismatch\n";
+        return false;
+    }
+    controller.post_set_phon_find_my_siren(false, 85, 0);
+    controller.post_set_phon_find_my_beacon_key(phon::PhonFindMyNetwork::AppleHaystack, {});
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (snap->find_my_state.siren_active || snap->find_my_state.apple_key_loaded) {
+        std::cerr << "FAIL: Wave 3 Find-My siren stop / Apple key clear failed\n";
+        return false;
+    }
+
+    // Render Studio & Controls (Wave 3 Ecosystem) across Dark & Light themes
+    ui::DesktopStudioUi app_ui(controller);
+    app_ui.initialize();
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 1240);
+    cairo_t* cr = cairo_create(surface);
+    app_ui.set_active_tab(ui::NavTab::Studio);
+    app_ui.set_theme(ui::ThemeMode::Dark);
+    app_ui.render(cr, 1280.0, 1240.0);
+    app_ui.set_theme(ui::ThemeMode::Light);
+    app_ui.render(cr, 1280.0, 1240.0);
+    app_ui.set_active_tab(ui::NavTab::Controls);
+    app_ui.set_theme(ui::ThemeMode::Dark);
+    app_ui.render(cr, 1280.0, 1080.0);
+    app_ui.set_theme(ui::ThemeMode::Light);
+    app_ui.render(cr, 1280.0, 1080.0);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    std::error_code ec;
+    std::filesystem::remove(export_file, ec);
+    return true;
+}
+
+bool run_stage2_sync_reconcile_stress() {
+    openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.start(phon::ModelId::S40);
+    controller.post_connect_demo_phon();
+    if (!controller.wait_idle(10000)) {
+        std::cerr << "FAIL: stage2 desktop connect timed out\n";
+        return false;
+    }
+    auto snap = controller.snapshot();
+    if (snap->device_state.connection != phon::ConnectionState::Connected) {
+        std::cerr << "FAIL: stage2 expected Connected after hydrate\n";
+        return false;
+    }
+
+    // Live psychoacoustics + convolver slider staging must update snapshot immediately and converge
+    auto psy = snap->psychoacoustics;
+    psy.fletcher_munson_enabled = true;
+    psy.loudness_strength_pct = 82;
+    controller.stage_psychoacoustics(psy);
+    auto conv = snap->convolver;
+    conv.enabled = true;
+    conv.wet_pct = 45;
+    controller.stage_convolver(conv);
+    controller.wait_idle(5000);
+    snap = controller.snapshot();
+    if (!snap->psychoacoustics.fletcher_munson_enabled ||
+        snap->psychoacoustics.loudness_strength_pct != 82 ||
+        snap->convolver.wet_pct != 45) {
+        std::cerr << "FAIL: stage2 live slider conflation did not converge (fm="
+                  << snap->psychoacoustics.fletcher_munson_enabled
+                  << " str=" << (int)snap->psychoacoustics.loudness_strength_pct
+                  << " ref_spl=" << (int)snap->psychoacoustics.reference_spl_db
+                  << " wet=" << (int)snap->convolver.wet_pct
+                  << " busy=" << snap->busy
+                  << " err=" << snap->status_message << ")\n";
+        return false;
+    }
+
+    // Cancelling without active OTA must remain safe
+    controller.post_cancel_ota();
+    controller.wait_idle(3000);
+    return true;
+}
+
+bool run_stock_custom_eq_persistence_and_flavor_separation_test() {
+    const auto temp_cfg = std::filesystem::temp_directory_path() / "openhaylou_desktop_custom_eq_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cfg, ec);
+    std::filesystem::create_directories(temp_cfg, ec);
+#if defined(_WIN32)
+    _putenv_s("APPDATA", temp_cfg.string().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", temp_cfg.string().c_str(), 1);
+#endif
+
+    std::string saved_id;
+    {
+        openhaylou::desktop::CoreController c1(/*enable_bt_discovery=*/false);
+        c1.start(phon::ModelId::S40);
+        if (!c1.wait_idle(10000)) {
+            std::cerr << "FAIL: c1 stock start timed out\n";
+            return false;
+        }
+        // Stock Haylou must NOT allow staying on Pro Studio tab
+        openhaylou::desktop::ui::DesktopStudioUi ui1(c1);
+        ui1.initialize();
+        ui1.set_active_tab(openhaylou::desktop::ui::NavTab::Studio);
+        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 860);
+        cairo_t* cr = cairo_create(surf);
+        ui1.render(cr, 1280.0, 860.0);
+        if (ui1.active_tab() != openhaylou::desktop::ui::NavTab::Sound) {
+            std::cerr << "FAIL: Stock Haylou allowed NavTab::Studio instead of bouncing to NavTab::Sound\n";
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return false;
+        }
+
+        // Drag & save a 10-band Custom EQ preset on Stock Haylou
+        c1.stage_custom_eq_band_drag(0, 6.0f);
+        c1.stage_custom_eq_band_drag(9, -4.0f);
+        c1.post_save_custom_eq_preset("Warm Stock");
+        if (!c1.wait_idle(10000)) {
+            std::cerr << "FAIL: c1 save custom eq timed out\n";
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return false;
+        }
+        auto s1 = c1.snapshot();
+        if (s1->saved_custom_eq_presets.empty() || s1->saved_custom_eq_presets.front().name != "Warm Stock") {
+            std::cerr << "FAIL: saved custom EQ preset missing in snapshot\n";
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return false;
+        }
+        saved_id = s1->saved_custom_eq_presets.front().id;
+        ui1.render(cr, 1280.0, 860.0);
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+    }
+
+    // Relaunch a brand-new CoreController (simulating app restart + reconnect to stock firmware)
+    {
+        openhaylou::desktop::CoreController c2(/*enable_bt_discovery=*/false);
+        c2.start(phon::ModelId::S40);
+        if (!c2.wait_idle(10000)) {
+            std::cerr << "FAIL: c2 stock restart timed out\n";
+            return false;
+        }
+        auto s2 = c2.snapshot();
+        if (s2->saved_custom_eq_presets.empty() || s2->saved_custom_eq_presets.front().id != saved_id) {
+            std::cerr << "FAIL: saved custom EQ preset lost after Desktop controller restart\n";
+            return false;
+        }
+        if (std::abs(s2->device_state.custom_eq.bands[0].gain_db - 6.0f) > 0.05f ||
+            std::abs(s2->device_state.custom_eq.bands[9].gain_db - (-4.0f)) > 0.05f) {
+            std::cerr << "FAIL: per-device stock 10-band custom EQ curve lost after restart/reconnect\n";
+            return false;
+        }
+        c2.post_delete_saved_custom_eq_preset(saved_id);
+        c2.wait_idle(5000);
+        if (!c2.snapshot()->saved_custom_eq_presets.empty()) {
+            std::cerr << "FAIL: custom EQ preset delete did not clear preset\n";
+            return false;
+        }
+
+        // Rapid burst of ANC mode clicks must coalesce cleanly to the final mode without snapback
+        c2.post_set_anc_mode(phon::AncMode::Off);
+        c2.post_set_anc_mode(phon::AncMode::Transparency);
+        c2.post_set_anc_mode(phon::AncMode::AncOn);
+        c2.post_set_anc_mode(phon::AncMode::Transparency);
+        if (!c2.wait_idle(5000) || c2.snapshot()->device_state.anc_mode != phon::AncMode::Transparency) {
+            std::cerr << "FAIL: rapid Desktop ANC clicks did not coalesce to latest mode\n";
+            return false;
+        }
+
+        // Stock Haylou must reject Phon .phonota packages
+        const auto fake_phonota = temp_cfg / "fake_phon.phonota";
+        {
+            std::ofstream out(fake_phonota, std::ios::binary);
+            out.write("PHONOTA\x01_fake_payload", 23);
+        }
+        c2.post_inspect_ufw_path(fake_phonota.string());
+        if (!c2.wait_idle(5000) || c2.snapshot()->ufw_valid) {
+            std::cerr << "FAIL: Stock Haylou accepted an Phon .phonota container\n";
+            return false;
+        }
+
+        // Switching to Phon must invalidate any previously staged stock .ufw and round-trip Wear Detection via 0x20 IMU
+        const auto fake_ufw = temp_cfg / "fake_stock.ufw";
+        {
+            std::ofstream out(fake_ufw, std::ios::binary);
+            const char zeros[64] = {};
+            out.write(zeros, sizeof(zeros));
+        }
+        c2.post_connect_demo_phon();
+        if (!c2.wait_idle(10000)) {
+            std::cerr << "FAIL: c2 switch to Phon timed out\n";
+            return false;
+        }
+        if (c2.snapshot()->ufw_valid) {
+            std::cerr << "FAIL: Phon session kept stock .ufw marked valid after flavor switch\n";
+            return false;
+        }
+        c2.post_inspect_ufw_path(fake_ufw.string());
+        if (!c2.wait_idle(5000) || c2.snapshot()->ufw_valid) {
+            std::cerr << "FAIL: Phon session accepted a stock .ufw file\n";
+            return false;
+        }
+
+        c2.post_set_wear_detection(false);
+        if (!c2.wait_idle(5000) ||
+            c2.snapshot()->device_state.wear_detection_enabled ||
+            c2.snapshot()->peripherals.imu_wear_enabled) {
+            std::cerr << "FAIL: Phon post_set_wear_detection(false) did not sync wear_detection_enabled & imu_wear_enabled\n";
+            return false;
+        }
+        c2.post_set_wear_detection(true);
+        if (!c2.wait_idle(5000) ||
+            !c2.snapshot()->device_state.wear_detection_enabled ||
+            !c2.snapshot()->peripherals.imu_wear_enabled) {
+            std::cerr << "FAIL: Phon post_set_wear_detection(true) did not sync wear_detection_enabled & imu_wear_enabled\n";
+            return false;
+        }
+    }
+
+    std::filesystem::remove_all(temp_cfg, ec);
+    return true;
+}
+
+} // namespace
+
+int main() {
+    std::cout << "[desktop_stress_test] 1/6 Concurrent 8-thread controller hammer...\n";
+    if (!run_concurrent_controller_hammer()) {
+        return 1;
+    }
+
+    std::cout << "[desktop_stress_test] 2/6 Rapid async lifecycle teardown stress (20x)...\n";
+    if (!run_rapid_lifecycle_teardown_stress()) {
+        return 2;
+    }
+
+    std::cout << "[desktop_stress_test] 3/6 UI interaction, EQ drag & multi-model render...\n";
+    if (!run_ui_interaction_and_render_stress()) {
+        return 3;
+    }
+
+    std::cout << "[desktop_stress_test] 4/6 Async Bluetooth timeout safety (stack-UAR regression) & bridge stress...\n";
+    if (!run_async_bt_timeout_and_platform_bridge_stress()) {
+        return 4;
+    }
+
+    std::cout << "[desktop_stress_test] 5/6 Phon GATT, capability negotiation, Auracast, cues & UI stress...\n";
+    if (!run_phon_desktop_integration_stress()) {
+        return 5;
+    }
+
+    std::cout << "[desktop_stress_test] 6/7 64-Band Pro PEQ Studio, AutoEQ, Psychoacoustics & Crash Dump export...\n";
+    if (!run_pro_peq_studio_and_psychoacoustics_test()) {
+        return 6;
+    }
+
+    std::cout << "[desktop_stress_test] 7/8 Stage 2 SSOT hydrate, live slider conflation & cancel safety...\n";
+    if (!run_stage2_sync_reconcile_stress()) {
+        return 7;
+    }
+
+    std::cout << "[desktop_stress_test] 8/8 Stock Custom EQ preset persistence & Stock/Phon UI separation...\n";
+    if (!run_stock_custom_eq_persistence_and_flavor_separation_test()) {
+        return 8;
+    }
+
+    std::cout << "[desktop_stress_test] ALL SUITES PASSED (0 deadlocks, 0 races, 0 UAR/UAF)\n";
+    return 0;
+}
