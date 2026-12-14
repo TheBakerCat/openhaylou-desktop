@@ -1,45 +1,50 @@
-# OpenHaylou Desktop Studio
+# OpenHaylou Desktop
 
-Cross-platform desktop studio (**macOS / Linux / Windows**) for **Phon** custom headphone firmware and **OpenHaylou** stock Bluetooth audio devices, powered by [`libphon`](deps/libphon), **SDL3**, **Cairo**, **FreeType**, and **HarfBuzz**.
+[![build](https://img.shields.io/github/actions/workflow/status/thebakercat/openhaylou-desktop/ci.yml?style=flat-square&label=build)](https://github.com/TheBakerCat/openhaylou-desktop/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/thebakercat/openhaylou-desktop?style=flat-square&color=555)](https://github.com/TheBakerCat/openhaylou-desktop/releases)
+[![license](https://img.shields.io/badge/license-BSD--3--Clause-555?style=flat-square)](LICENSE)
+![Telegram](https://telegram-badge.vercel.app/api/telegram-badge?channelId=@thebakerc_at&style=flat-square)
+
+> [!NOTE]
+> Most of this codebase was written with AI. If you find this unacceptable and are experiencing butthurt, feel free to leave this repository and write your own absolutely true implementation.
+
+Cross-platform desktop app (macOS, Linux, Windows) for stock Haylou devices and headphones running [phon-fw](https://github.com/TheBakerCat/phon-fw), built on top of [libphon](https://github.com/TheBakerCat/libphon) and Cairo.
 
 ## Features
 
-- **Phon BLE GATT Studio**:
-  - **64-Band Pro PEQ Studio**: Real-time RBJ biquad curve editor, AutoEQ `.txt` / Squiglink JSON import, target emulations, auto-preamp headroom guard, solo/bypass, and flash Save/Revert.
-  - **Smart ANC Lab**: Quiet Room modes, Wind & Hood mitigation, Anti-Shock DRC, Hum Notch Tracker, Speak-to-Chat, Transparency Profiles, and Fit-Seal Calibration.
-  - **Psychoacoustics & Convolver**: Fletcher-Munson ISO 226 compensation, BS2B crossfeed + M/S stereo width, Tube Warmth / Psycho-Bass, and 48 kHz `.wav`/`.irs` stereo convolver upload.
-  - **Wave 3 Ecosystem & Recovery**: Dual-mode Multipoint, Google Fast Pair & Microsoft Swift Pair, Find-My Siren & offline beacons, `.phonota` dual-bank OTA updates, and silent crash dump export.
-- **OpenHaylou Stock Device Support**:
-  - 37 Haylou headphone/earbud models via RFCOMM/SPP control, ANC & 10-band Custom EQ, touch gesture remapping, and JieLi `.ufw` RCSP OTA.
-  - Built-in hardware simulator (`SimulatedS40Transport`) for offline testing and UI previewing.
+- Stock Haylou devices: ANC/transparency modes, EQ presets and custom EQ, touch remapping (on supported TWS models), and `.ufw` firmware updates.
+- Phon firmware: parametric EQ & AutoEQ import, convolver and psychoacoustics, Smart ANC, LE Audio / Auracast / multipoint settings, device logs and crash reports, bank switching, and signed `.phonota` OTA updates.
 
-## Building & Testing
+## Download
 
-### Prerequisites
+Prebuilt packages for macOS, Linux, and Windows are available on the [Releases](https://github.com/TheBakerCat/openhaylou-desktop/releases) page.
 
-- **CMake** >= 3.20, **Ninja**, **C++20** compiler (AppleClang / GCC / MinGW / MSVC)
-- **SDL3**, **Cairo**, **FreeType**, **HarfBuzz** (`brew install sdl3 cairo freetype harfbuzz pkg-config ninja` on macOS)
+## Build & test
 
-### Out-of-Source CMake + CTest
+Prerequisites: CMake >= 3.20, Ninja, C++20 compiler, SDL3, Cairo, FreeType, HarfBuzz.
+On macOS: `brew install sdl3 cairo freetype harfbuzz pkg-config ninja`.
 
-```sh
-git clone --recursive <repo-url>
+```bash
+git clone --recursive https://github.com/TheBakerCat/openhaylou-desktop.git
 cd openhaylou-desktop
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-On macOS this produces `build/openhaylou_desktop` and stages `build/OpenHaylou.app`.
+Presets and cross-build helper:
 
-### CMake Presets & Cross-Build Helper
-
-```sh
+```bash
 python3 scripts/cross_build.py --doctor
 cmake --preset macos-arm64
 cmake --build --preset macos-arm64
 ```
 
+## Related projects
+
+- Firmware: [phon-fw](https://github.com/TheBakerCat/phon-fw) · Library: [libphon](https://github.com/TheBakerCat/libphon)
+- Other platforms: [Android](https://github.com/TheBakerCat/openhaylou-android) · [iOS](https://github.com/TheBakerCat/openhaylou-ios)
+
 ## License
 
-Licensed under the **3-Clause BSD License** (`BSD-3-Clause`). See [`LICENSE`](LICENSE).
+BSD-3-Clause. See [`LICENSE`](LICENSE).
