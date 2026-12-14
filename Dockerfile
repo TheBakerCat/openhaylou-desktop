@@ -40,11 +40,17 @@ RUN curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SD
 WORKDIR /src
 COPY . .
 
-RUN cmake -S . -B /build -G Ninja \
+RUN cmake -S . -B /build-tests -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DOPENHAYLOU_DESKTOP_BUILD_TESTS=ON \
+    && cmake --build /build-tests --parallel \
+    && ctest --test-dir /build-tests --output-on-failure \
+    && rm -rf /build-tests \
+    && cmake -S . -B /build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DOPENHAYLOU_DESKTOP_BUILD_TESTS=OFF \
+        -DOPENHAYLOU_ENABLE_DEMO_MODELS=OFF \
     && cmake --build /build --parallel \
-    && ctest --test-dir /build --output-on-failure \
     && mkdir -p /out/usr/local/bin \
     && cp /build/openhaylou_desktop /out/usr/local/bin/openhaylou_desktop
 

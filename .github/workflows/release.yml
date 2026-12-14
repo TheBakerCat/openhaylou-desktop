@@ -39,11 +39,16 @@ jobs:
 
       - name: Configure, Build, and Test
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build-tests -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DOPENHAYLOU_DESKTOP_BUILD_TESTS=ON
+          cmake --build build-tests --parallel
+          ctest --test-dir build-tests --output-on-failure
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENHAYLOU_DESKTOP_BUILD_TESTS=OFF \
+            -DOPENHAYLOU_ENABLE_DEMO_MODELS=OFF
           cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
 
       - name: Stamp Info.plist, bundle Frameworks, and sign OpenHaylou.app
         env:
@@ -195,11 +200,16 @@ jobs:
 
       - name: Configure, Build, and Test (Windows UCRT64)
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build-tests -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DOPENHAYLOU_DESKTOP_BUILD_TESTS=ON
+          cmake --build build-tests --parallel
+          ctest --test-dir build-tests --output-on-failure
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENHAYLOU_DESKTOP_BUILD_TESTS=OFF \
+            -DOPENHAYLOU_ENABLE_DEMO_MODELS=OFF
           cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
 
       - name: Bundle Windows DLLs and package ZIP
         run: |
@@ -230,6 +240,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract release notes from tag
+        run: |
+          git tag -l --format='%(contents)' "${{ github.ref_name }}" > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "## OpenHaylou Desktop ${{ github.ref_name }}" > release-notes.md
+          fi
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -246,12 +265,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-dist/*
-          generate_release_notes: true
-          body: |
-            ## OpenHaylou Desktop `${{ github.ref_name }}`
-
-            ### Artifacts
-            - **macOS (Apple Silicon)**: `.dmg` installer and `.zip` bundle (`OpenHaylou.app`, self-contained frameworks, ad-hoc signed unless Developer ID secret is configured).
-            - **Linux (`x86_64`)**: Portable `.tar.gz` with bundled `libSDL3.so` and `openhaylou-desktop` launcher (requires system Cairo, FreeType, HarfBuzz, X11, D-Bus).
-            - **Windows (`x86_64`)**: Portable `.zip` with bundled UCRT64 runtime DLLs.
-            - `SHA256SUMS.txt` — SHA-256 checksums for all artifacts.
+          body_path: release-notes.md
+          generate_release_notes: false
