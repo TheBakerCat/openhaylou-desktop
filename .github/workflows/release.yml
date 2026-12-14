@@ -1,0 +1,257 @@
+name: Release Desktop
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0-dev"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            VER="${{ inputs.version || '0.1.0-dev' }}"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install macOS dependencies
+        run: brew install sdl3 cairo freetype harfbuzz pkg-config ninja
+
+      - name: Configure, Build, and Test
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENHAYLOU_DESKTOP_BUILD_TESTS=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Stamp Info.plist, bundle Frameworks, and sign OpenHaylou.app
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          APP="build/OpenHaylou.app"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VER}" "${APP}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VER}" "${APP}/Contents/Info.plist"
+
+          SIGN_ID="-"
+          if [ -n "${MACOS_CERT_P12_BASE64:-}" ] && [ -n "${MACOS_CERT_PASSWORD:-}" ] && [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            CERT_PATH="${RUNNER_TEMP}/dev-id.p12"
+            echo -n "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            SIGN_ID="$MACOS_SIGN_IDENTITY"
+          fi
+
+          python3 scripts/bundle_macos_app.py "$APP" --sign-identity "$SIGN_ID"
+          "${APP}/Contents/MacOS/openhaylou_desktop" --help
+
+      - name: Package DMG and ZIP
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist dmg-stage
+          cp -R build/OpenHaylou.app dmg-stage/OpenHaylou.app
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create \
+            -volname "OpenHaylou ${VER}" \
+            -srcfolder dmg-stage \
+            -ov \
+            -format UDZO \
+            "dist/OpenHaylou-${VER}-macos-arm64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent build/OpenHaylou.app "dist/OpenHaylou-${VER}-macos-arm64.zip"
+
+      - name: Clean up temporary macOS keychain
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/dev-id.p12" "${RUNNER_TEMP}/app-signing.keychain-db"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: dist/*
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            VER="${{ inputs.version || '0.1.0-dev' }}"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test Linux release via Dockerfile
+        run: docker build --progress=plain -t openhaylou-desktop:release .
+
+      - name: Package portable Linux x86_64 tarball
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends patchelf libcairo2 libfreetype6 libharfbuzz0b libx11-6 libdbus-1-3
+          VER="${{ steps.meta.outputs.version }}"
+          PKG="OpenHaylou-${VER}-linux-x86_64"
+          mkdir -p "stage/${PKG}/bin" "stage/${PKG}/lib" dist
+          CID="$(docker create openhaylou-desktop:release)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          docker cp "${CID}:/usr/local/bin/openhaylou_desktop" "stage/${PKG}/bin/openhaylou_desktop"
+          docker cp "${CID}:/usr/local/lib/." "stage/${PKG}/lib/"
+          find "stage/${PKG}/lib" -maxdepth 1 ! -name 'libSDL3*' ! -path "stage/${PKG}/lib" -exec rm -rf {} +
+          patchelf --set-rpath '$ORIGIN/../lib' "stage/${PKG}/bin/openhaylou_desktop"
+          cat > "stage/${PKG}/openhaylou-desktop" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export LD_LIBRARY_PATH="${DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          exec "${DIR}/bin/openhaylou_desktop" "$@"
+          SH
+          chmod +x "stage/${PKG}/openhaylou-desktop" "stage/${PKG}/bin/openhaylou_desktop"
+          cp LICENSE README.md "stage/${PKG}/"
+          "stage/${PKG}/openhaylou-desktop" --help
+          tar -C stage -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up MSYS2 UCRT64 toolchain and dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-cairo
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-harfbuzz
+            zip
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            VER="${{ inputs.version || '0.1.0-dev' }}"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure, Build, and Test (Windows UCRT64)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENHAYLOU_DESKTOP_BUILD_TESTS=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Bundle Windows DLLs and package ZIP
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          PKG="OpenHaylou-${VER}-windows-x86_64"
+          mkdir -p "stage/${PKG}" dist
+          cp build/openhaylou_desktop.exe "stage/${PKG}/openhaylou_desktop.exe"
+          cp LICENSE README.md "stage/${PKG}/"
+          ldd build/openhaylou_desktop.exe \
+            | awk '/\/ucrt64\/bin\// {print $3}' \
+            | sort -u \
+            | while read -r dll; do
+                cp "$dll" "stage/${PKG}/"
+              done
+          # Verify clean launch with bundled DLLs isolated from /ucrt64/bin
+          (PATH="/c/Windows/System32:/c/Windows" "stage/${PKG}/openhaylou_desktop.exe" --help)
+          (cd stage && zip -qr "../dist/${PKG}.zip" "${PKG}")
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: dist/*
+
+  publish-release:
+    needs: [build-macos, build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-dist/*
+          generate_release_notes: true
+          body: |
+            ## OpenHaylou Desktop `${{ github.ref_name }}`
+
+            ### Artifacts
+            - **macOS (Apple Silicon)**: `.dmg` installer and `.zip` bundle (`OpenHaylou.app`, self-contained frameworks, ad-hoc signed unless Developer ID secret is configured).
+            - **Linux (`x86_64`)**: Portable `.tar.gz` with bundled `libSDL3.so` and `openhaylou-desktop` launcher (requires system Cairo, FreeType, HarfBuzz, X11, D-Bus).
+            - **Windows (`x86_64`)**: Portable `.zip` with bundled UCRT64 runtime DLLs.
+            - `SHA256SUMS.txt` — SHA-256 checksums for all artifacts.
