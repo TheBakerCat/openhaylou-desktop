@@ -1,0 +1,3 @@
+[submodule "deps/libphon"]
+	path = deps/libphon
+	url = ../libphon.git
