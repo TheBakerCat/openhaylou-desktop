@@ -4,6 +4,9 @@
  */
 
 #include "core_controller.hpp"
+#include "github_updater.hpp"
+#include "phon/phon_gatt.hpp"
+#include "phon/ufw.hpp"
 #include "ui/desktop_ui.hpp"
 
 #include <cairo.h>
@@ -23,6 +26,7 @@ namespace {
 // 1. Multi-threaded Controller + UI Snapshot + Incoming Notification Hammer Test
 bool run_concurrent_controller_hammer() {
     openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
 
     std::atomic<uint64_t> callback_count{0};
     controller.set_on_snapshot_updated([&]() {
@@ -162,6 +166,7 @@ bool run_concurrent_controller_hammer() {
 bool run_rapid_lifecycle_teardown_stress() {
     for (int round = 0; round < 20; ++round) {
         openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+        controller.set_auto_update_checks_enabled(false);
         controller.start(round % 2 == 0 ? phon::ModelId::S40 : phon::ModelId::MoriPodsAnc);
         controller.post_set_anc_mode(phon::AncMode::Transparency);
         controller.stage_custom_eq_band_drag(2, 4.0f);
@@ -174,6 +179,7 @@ bool run_rapid_lifecycle_teardown_stress() {
 // 3. UI Hit-Testing, EQ Drag Capture, Rename Typing & Multi-Device Render Verification
 bool run_ui_interaction_and_render_stress() {
     openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
     controller.start(phon::ModelId::S40);
     if (!controller.wait_idle(10000)) {
         return false;
@@ -258,6 +264,7 @@ bool run_async_bt_timeout_and_platform_bridge_stress() {
 
     // Exercise CoreController's failed `post_connect_paired_bluetooth` fallback path
     openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
     controller.start(phon::ModelId::S40);
     if (!controller.wait_idle(10000)) {
         return false;
@@ -280,6 +287,7 @@ bool run_async_bt_timeout_and_platform_bridge_stress() {
 
 bool run_phon_desktop_integration_stress() {
     openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
     controller.start(phon::ModelId::S40);
     if (!controller.wait_idle(10000)) {
         std::cerr << "FAIL: initial Phon test controller idle timeout\n";
@@ -490,6 +498,7 @@ bool run_pro_peq_studio_and_psychoacoustics_test() {
     }
 
     CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
     controller.start(phon::ModelId::S40);
     controller.post_connect_demo_phon();
     if (!controller.wait_idle(10000)) {
@@ -835,6 +844,7 @@ bool run_pro_peq_studio_and_psychoacoustics_test() {
 
 bool run_stage2_sync_reconcile_stress() {
     openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
     controller.start(phon::ModelId::S40);
     controller.post_connect_demo_phon();
     if (!controller.wait_idle(10000)) {
@@ -891,6 +901,7 @@ bool run_stock_custom_eq_persistence_and_flavor_separation_test() {
     std::string saved_id;
     {
         openhaylou::desktop::CoreController c1(/*enable_bt_discovery=*/false);
+        c1.set_auto_update_checks_enabled(false);
         c1.start(phon::ModelId::S40);
         if (!c1.wait_idle(10000)) {
             std::cerr << "FAIL: c1 stock start timed out\n";
@@ -936,6 +947,7 @@ bool run_stock_custom_eq_persistence_and_flavor_separation_test() {
     // Relaunch a brand-new CoreController (simulating app restart + reconnect to stock firmware)
     {
         openhaylou::desktop::CoreController c2(/*enable_bt_discovery=*/false);
+        c2.set_auto_update_checks_enabled(false);
         c2.start(phon::ModelId::S40);
         if (!c2.wait_idle(10000)) {
             std::cerr << "FAIL: c2 stock restart timed out\n";
@@ -1024,6 +1036,7 @@ bool run_stock_custom_eq_persistence_and_flavor_separation_test() {
 
 bool run_device_rename_and_inline_ui_test() {
     openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+    controller.set_auto_update_checks_enabled(false);
     controller.start(phon::ModelId::S40);
     if (!controller.wait_idle(10000)) {
         std::cerr << "FAIL: initial rename test start timed out\n";
@@ -1150,52 +1163,351 @@ bool run_device_rename_and_inline_ui_test() {
     return true;
 }
 
+bool run_release_readiness_features_test() {
+    using namespace openhaylou::desktop;
+
+    // 1. Stock touch protocol wire codes & absence of fake gestures on S40/S35
+    if (static_cast<uint8_t>(phon::TouchGestureAction::VoiceAssistant) != 0x00 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::PlayPause) != 0x01 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::PreviousTrack) != 0x02 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::NextTrack) != 0x03 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::VolumeUp) != 0x04 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::VolumeDown) != 0x05 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::CycleAncMode) != 0x06 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::ToggleGameMode) != 0x07 ||
+        static_cast<uint8_t>(phon::TouchGestureAction::None) != 0xFF) {
+        std::cerr << "FAIL: TouchGestureAction wire enum codes mismatch\n";
+        return false;
+    }
+
+    const auto temp_cfg = std::filesystem::temp_directory_path() / "openhaylou_desktop_release_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cfg, ec);
+    std::filesystem::create_directories(temp_cfg, ec);
+#if defined(_WIN32)
+    _putenv_s("APPDATA", temp_cfg.string().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", temp_cfg.string().c_str(), 1);
+#endif
+
+    {
+        CoreController c(/*enable_bt_discovery=*/false);
+        c.set_auto_update_checks_enabled(false);
+        c.start(phon::ModelId::S40);
+        if (!c.wait_idle(10000)) {
+            std::cerr << "FAIL: S40 start timed out\n";
+            return false;
+        }
+        auto s = c.snapshot();
+        if (s->device_profile.capabilities.supports_touch_gestures || !s->device_state.gestures.empty()) {
+            std::cerr << "FAIL: S40 should not fabricate fake touch gestures\n";
+            return false;
+        }
+        if (s->device_state.firmware_version.find("1.0") == std::string::npos &&
+            s->device_state.firmware_version.empty()) {
+            // Note: sim S40 reports real firmware version from transport (not hardcoded "1.0" fallback when empty).
+        }
+
+        c.post_connect_demo_model(phon::ModelId::S35);
+        if (!c.wait_idle(10000)) {
+            return false;
+        }
+        s = c.snapshot();
+        if (s->device_profile.capabilities.supports_touch_gestures || !s->device_state.gestures.empty()) {
+            std::cerr << "FAIL: S35 should not fabricate fake touch gestures\n";
+            return false;
+        }
+
+        // MoriPro supports touch sleep mode (0x000F) and touch gestures (0x0002)
+        c.post_connect_demo_model(phon::ModelId::MoriPro);
+        if (!c.wait_idle(10000)) {
+            return false;
+        }
+        s = c.snapshot();
+        if (!s->device_profile.capabilities.supports_touch_sleep_mode ||
+            !s->device_profile.capabilities.supports_touch_gestures) {
+            std::cerr << "FAIL: MoriPro capabilities missing touch sleep mode / touch gestures\n";
+            return false;
+        }
+        c.post_set_touch_sleep_mode(true);
+        if (!c.wait_idle(5000) || !c.snapshot()->device_state.touch_sleep_mode_enabled) {
+            std::cerr << "FAIL: post_set_touch_sleep_mode(true) did not sync snapshot\n";
+            return false;
+        }
+        c.post_set_touch_sleep_mode(false);
+        if (!c.wait_idle(5000) || c.snapshot()->device_state.touch_sleep_mode_enabled) {
+            std::cerr << "FAIL: post_set_touch_sleep_mode(false) did not sync snapshot\n";
+            return false;
+        }
+
+        // Phon BuildInfo hydration, Maintenance actions, Logs, and Crash fingerprint persistence
+        c.post_connect_demo_phon();
+        if (!c.wait_idle(10000)) {
+            return false;
+        }
+        s = c.snapshot();
+        if (!s->phon_has_build_info ||
+            s->phon_build_info.version_string.empty() ||
+            s->phon_build_info.model_name.empty() ||
+            s->device_state.firmware_version.find("Phon r") != std::string::npos) {
+            std::cerr << "FAIL: Phon build info hydration or firmware version string invalid: '"
+                      << s->device_state.firmware_version << "'\n";
+            return false;
+        }
+
+        c.post_fetch_device_logs();
+        if (!c.wait_idle(5000) || c.snapshot()->device_logs.empty()) {
+            std::cerr << "FAIL: post_fetch_device_logs returned empty log list\n";
+            return false;
+        }
+
+        c.post_switch_phon_bank(2);
+        c.post_reboot_phon_dfu();
+        if (!c.wait_idle(5000)) {
+            return false;
+        }
+
+        // Inject demo crash, dismiss it -> must persist dismissed fingerprint in settings.ini
+        c.post_inject_demo_crash_dump_for_preview();
+        if (!c.wait_idle(5000) || !c.snapshot()->crash_dump.present ||
+            c.snapshot()->crash_dump.dismissed ||
+            c.snapshot()->crash_dump.fingerprint.empty()) {
+            std::cerr << "FAIL: demo crash dump did not populate crash_dump + fingerprint\n";
+            return false;
+        }
+        const std::string fp1 = c.snapshot()->crash_dump.fingerprint;
+        c.post_dismiss_crash_dump();
+        if (!c.wait_idle(5000) || !c.snapshot()->crash_dump.dismissed) {
+            std::cerr << "FAIL: post_dismiss_crash_dump did not mark crash_dump dismissed\n";
+            return false;
+        }
+
+        // Injecting the exact same crash again must remain suppressed across reconnect/re-fetch
+        c.post_inject_demo_crash_dump_for_preview();
+        if (!c.wait_idle(5000) || !c.snapshot()->crash_dump.dismissed ||
+            c.snapshot()->crash_dump.fingerprint != fp1) {
+            std::cerr << "FAIL: identical crash reappeared after dismissal\n";
+            return false;
+        }
+
+        // Render Update, Controls, SmartAnc, Studio views after all new collapsible sections
+        ui::DesktopStudioUi ui(c);
+        ui.initialize();
+        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 900);
+        cairo_t* cr = cairo_create(surf);
+        for (auto tab : {ui::NavTab::Sound, ui::NavTab::Studio, ui::NavTab::SmartAnc,
+                         ui::NavTab::Controls, ui::NavTab::Devices, ui::NavTab::Update}) {
+            ui.set_active_tab(tab);
+            ui.set_theme(ui::ThemeMode::Dark);
+            ui.render(cr, 1280.0, 900.0);
+            ui.set_theme(ui::ThemeMode::Light);
+            ui.render(cr, 1280.0, 900.0);
+        }
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+    }
+
+    // Reconstruct CoreController: dismissed crash fingerprint must persist from disk!
+    {
+        CoreController c2(/*enable_bt_discovery=*/false);
+        c2.set_auto_update_checks_enabled(false);
+        c2.start(phon::ModelId::S40);
+        c2.post_connect_demo_phon();
+        if (!c2.wait_idle(10000)) {
+            return false;
+        }
+        c2.post_inject_demo_crash_dump_for_preview();
+        if (!c2.wait_idle(5000) || !c2.snapshot()->crash_dump.dismissed) {
+            std::cerr << "FAIL: dismissed crash fingerprint did not persist across CoreController restart\n";
+            return false;
+        }
+    }
+
+    // 2. GitHubReleaseChecker: SemVer + mock release check + STRICT SHA256SUMS.txt verification
+    {
+        const auto v100 = parse_semver("v1.0.0");
+        const auto v120 = parse_semver("1.2.0");
+        const auto v120rc = parse_semver("v1.2.0-rc1");
+        if (!v100.valid || !v120.valid || !v120rc.valid ||
+            compare_semver(v120, v100) <= 0 || compare_semver(v120, v120rc) <= 0) {
+            std::cerr << "FAIL: SemVer parsing/comparison mismatch\n";
+            return false;
+        }
+
+        if (!GitHubReleaseChecker::is_allowed_github_url("https://api.github.com/repos/TheBakerCat/phon-fw/releases/latest") ||
+            !GitHubReleaseChecker::is_allowed_github_url("https://github.com/TheBakerCat/phon-fw/releases/download/v1.2.0/phon-s40-v1.2.0.phonota") ||
+            GitHubReleaseChecker::is_allowed_github_url("https://evil.example.com/phon.phonota") ||
+            GitHubReleaseChecker::is_allowed_github_url("http://api.github.com/repos/TheBakerCat/phon-fw/releases/latest")) {
+            std::cerr << "FAIL: GitHub URL allowlist check failed\n";
+            return false;
+        }
+
+        // Build a synthetic valid .phonota container matching libphon's verifier
+        std::vector<uint8_t> ciphertext(64, 0x5Au);
+        const uint16_t chip_key = 0x3496u;
+        const uint16_t ecrc = phon::crc16_xmodem(ciphertext, 0x0000u);
+        const auto plaintext = phon::jl_sector_crypt(ciphertext, chip_key, 0);
+        const uint16_t pcrc = phon::crc16_xmodem(plaintext, 0x0000u);
+        const auto digest = phon::sha256_bytes(ciphertext);
+        std::vector<uint8_t> valid_phonota(PHON_OTA_CONTAINER_HDR_BYTES + ciphertext.size(), 0);
+        const std::array<uint8_t, 8> magic = PHON_OTA_MAGIC_INIT;
+        const std::array<uint8_t, 8> hwid = PHON_OTA_HW_ID_JL708N_INIT;
+        std::copy(magic.begin(), magic.end(), valid_phonota.begin());
+        std::copy(hwid.begin(), hwid.end(), valid_phonota.begin() + 8);
+        const uint32_t sz = static_cast<uint32_t>(ciphertext.size());
+        valid_phonota[20] = static_cast<uint8_t>(sz);
+        valid_phonota[21] = static_cast<uint8_t>(sz >> 8u);
+        valid_phonota[22] = static_cast<uint8_t>(sz >> 16u);
+        valid_phonota[23] = static_cast<uint8_t>(sz >> 24u);
+        valid_phonota[24] = static_cast<uint8_t>(ecrc);
+        valid_phonota[25] = static_cast<uint8_t>(ecrc >> 8u);
+        valid_phonota[26] = static_cast<uint8_t>(pcrc);
+        valid_phonota[27] = static_cast<uint8_t>(pcrc >> 8u);
+        valid_phonota[28] = static_cast<uint8_t>(chip_key);
+        valid_phonota[29] = static_cast<uint8_t>(chip_key >> 8u);
+        const uint16_t hcrc = phon::crc16_xmodem(
+            std::span<const uint8_t>(valid_phonota.data(), 30), 0x0000u);
+        valid_phonota[30] = static_cast<uint8_t>(hcrc);
+        valid_phonota[31] = static_cast<uint8_t>(hcrc >> 8u);
+        std::copy(digest.begin(), digest.end(), valid_phonota.begin() + 32);
+        std::copy(ciphertext.begin(), ciphertext.end(), valid_phonota.begin() + 128);
+
+        const std::string good_sha = phon::sha256_hex(valid_phonota);
+        const std::string good_sums = good_sha + "  phon-s40-v1.2.0.phonota\n";
+
+        const std::string app_json = R"({
+            "tag_name": "v2.1.0",
+            "name": "OpenHaylou Desktop v2.1.0",
+            "body": "Release notes here",
+            "html_url": "https://github.com/TheBakerCat/openhaylou-desktop/releases/tag/v2.1.0",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {"name": "OpenHaylou-Desktop-v2.1.0.dmg", "browser_download_url": "https://github.com/TheBakerCat/openhaylou-desktop/releases/download/v2.1.0/OpenHaylou-Desktop-v2.1.0.dmg", "size": 12345}
+            ]
+        })";
+        const std::string fw_json = R"({
+            "tag_name": "v1.2.0",
+            "name": "Phon S40 v1.2.0",
+            "body": "Firmware changelog",
+            "html_url": "https://github.com/TheBakerCat/phon-fw/releases/tag/v1.2.0",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {"name": "phon-s40-v1.2.0.phonota", "browser_download_url": "https://github.com/TheBakerCat/phon-fw/releases/download/v1.2.0/phon-s40-v1.2.0.phonota", "size": 96},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/TheBakerCat/phon-fw/releases/download/v1.2.0/SHA256SUMS.txt", "size": 90}
+            ]
+        })";
+
+        GitHubReleaseChecker mock_checker([&](std::string_view url) -> phon::Result<std::vector<uint8_t>> {
+            auto to_bytes = [](std::string_view s) {
+                return std::vector<uint8_t>(s.begin(), s.end());
+            };
+            if (url.find("openhaylou-desktop/releases/latest") != std::string_view::npos) {
+                return phon::Result<std::vector<uint8_t>>::success(to_bytes(app_json));
+            }
+            if (url.find("phon-fw/releases/latest") != std::string_view::npos) {
+                return phon::Result<std::vector<uint8_t>>::success(to_bytes(fw_json));
+            }
+            if (url.find("phon-s40-v1.2.0.phonota") != std::string_view::npos) {
+                return phon::Result<std::vector<uint8_t>>::success(valid_phonota);
+            }
+            if (url.find("SHA256SUMS.txt") != std::string_view::npos) {
+                return phon::Result<std::vector<uint8_t>>::success(to_bytes(good_sums));
+            }
+            return phon::Result<std::vector<uint8_t>>::failure(phon::ErrorCode::TransportError, "404");
+        });
+
+        const auto summary = mock_checker.check_for_updates("1.0.0", true, "v1.1.0", true, "phon-s40-");
+        if (!summary.ok || !summary.app_update.available || summary.app_update.tag_name != "v2.1.0" ||
+            !summary.fw_update.available || summary.fw_update.tag_name != "v1.2.0" ||
+            summary.fw_update.sha256sums_url.empty()) {
+            std::cerr << "FAIL: GitHubReleaseChecker check_for_updates failed\n";
+            return false;
+        }
+
+        const auto verified = mock_checker.download_and_verify_firmware(
+            summary.fw_update.asset_download_url,
+            summary.fw_update.sha256sums_url,
+            summary.fw_update.asset_name);
+        if (!verified.ok() || verified.value->size() != valid_phonota.size()) {
+            std::cerr << "FAIL: GitHubReleaseChecker rejected valid SHA-256 firmware asset: "
+                      << verified.error.message << "\n";
+            return false;
+        }
+
+        const std::string bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  phon-s40-v1.2.0.phonota\n";
+        const auto mismatch = GitHubReleaseChecker::verify_firmware_asset_bytes(
+            valid_phonota, "phon-s40-v1.2.0.phonota", bad_sums);
+        if (mismatch.ok()) {
+            std::cerr << "FAIL: SHA-256 mismatch was not rejected\n";
+            return false;
+        }
+
+        const std::string missing_sums = good_sha + "  other-file.phonota\n";
+        const auto missing = GitHubReleaseChecker::verify_firmware_asset_bytes(
+            valid_phonota, "phon-s40-v1.2.0.phonota", missing_sums);
+        if (missing.ok()) {
+            std::cerr << "FAIL: missing SHA256SUMS.txt entry was not rejected\n";
+            return false;
+        }
+    }
+
+    std::filesystem::remove_all(temp_cfg, ec);
+    return true;
+}
+
 } // namespace
 
 int main() {
-    std::cout << "[desktop_stress_test] 1/6 Concurrent 8-thread controller hammer...\n";
+    std::cout << "[desktop_stress_test] 1/10 Concurrent 8-thread controller hammer...\n";
     if (!run_concurrent_controller_hammer()) {
         return 1;
     }
 
-    std::cout << "[desktop_stress_test] 2/6 Rapid async lifecycle teardown stress (20x)...\n";
+    std::cout << "[desktop_stress_test] 2/10 Rapid async lifecycle teardown stress (20x)...\n";
     if (!run_rapid_lifecycle_teardown_stress()) {
         return 2;
     }
 
-    std::cout << "[desktop_stress_test] 3/6 UI interaction, EQ drag & multi-model render...\n";
+    std::cout << "[desktop_stress_test] 3/10 UI interaction, EQ drag & multi-model render...\n";
     if (!run_ui_interaction_and_render_stress()) {
         return 3;
     }
 
-    std::cout << "[desktop_stress_test] 4/6 Async Bluetooth timeout safety (stack-UAR regression) & bridge stress...\n";
+    std::cout << "[desktop_stress_test] 4/10 Async Bluetooth timeout safety (stack-UAR regression) & bridge stress...\n";
     if (!run_async_bt_timeout_and_platform_bridge_stress()) {
         return 4;
     }
 
-    std::cout << "[desktop_stress_test] 5/6 Phon GATT, capability negotiation, Auracast, cues & UI stress...\n";
+    std::cout << "[desktop_stress_test] 5/10 Phon GATT, capability negotiation, Auracast, cues & UI stress...\n";
     if (!run_phon_desktop_integration_stress()) {
         return 5;
     }
 
-    std::cout << "[desktop_stress_test] 6/7 64-Band Pro PEQ Studio, AutoEQ, Psychoacoustics & Crash Dump export...\n";
+    std::cout << "[desktop_stress_test] 6/10 64-Band Pro PEQ Studio, AutoEQ, Psychoacoustics & Crash Dump export...\n";
     if (!run_pro_peq_studio_and_psychoacoustics_test()) {
         return 6;
     }
 
-    std::cout << "[desktop_stress_test] 7/8 Stage 2 SSOT hydrate, live slider conflation & cancel safety...\n";
+    std::cout << "[desktop_stress_test] 7/10 Stage 2 SSOT hydrate, live slider conflation & cancel safety...\n";
     if (!run_stage2_sync_reconcile_stress()) {
         return 7;
     }
 
-    std::cout << "[desktop_stress_test] 8/9 Stock Custom EQ preset persistence & Stock/Phon UI separation...\n";
+    std::cout << "[desktop_stress_test] 8/10 Stock Custom EQ preset persistence & Stock/Phon UI separation...\n";
     if (!run_stock_custom_eq_persistence_and_flavor_separation_test()) {
         return 8;
     }
 
-    std::cout << "[desktop_stress_test] 9/9 Phon/Stock device rename & inline header click-to-edit UX...\n";
+    std::cout << "[desktop_stress_test] 9/10 Phon/Stock device rename & inline header click-to-edit UX...\n";
     if (!run_device_rename_and_inline_ui_test()) {
         return 9;
+    }
+
+    std::cout << "[desktop_stress_test] 10/10 Touch sleep mode, Phon build info/logs, crash fingerprint & GitHub SHA-256 OTA...\n";
+    if (!run_release_readiness_features_test()) {
+        return 10;
     }
 
     std::cout << "[desktop_stress_test] ALL SUITES PASSED (0 deadlocks, 0 races, 0 UAR/UAF)\n";

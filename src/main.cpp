@@ -28,6 +28,7 @@ namespace {
 constexpr int kDefaultLogicalWidth  = 1280;
 constexpr int kDefaultLogicalHeight = 820;
 
+#if OPENHAYLOU_ENABLE_DEMO_MODELS
 bool render_offscreen_png(
     openhaylou::desktop::ui::DesktopStudioUi& ui,
     int logical_w,
@@ -87,6 +88,7 @@ int run_headless_smoke(
     int exit_code = 0;
     {
         openhaylou::desktop::CoreController controller(/*enable_bt_discovery=*/false);
+        controller.set_auto_update_checks_enabled(false);
         controller.start(phon::ModelId::S40);
         if (!controller.wait_idle()) {
             std::cerr << "[smoke] Initial S40 startup timed out\n";
@@ -278,6 +280,18 @@ int run_headless_smoke(
     }
     return exit_code;
 }
+#else
+int run_headless_smoke(
+    openhaylou::desktop::ui::ThemeMode initial_theme,
+    std::string_view ufw_override,
+    std::string_view preview_out) {
+    (void)initial_theme;
+    (void)ufw_override;
+    (void)preview_out;
+    std::cerr << "[openhaylou-desktop --headless-smoke] Demo models are disabled in this Release build\n";
+    return 1;
+}
+#endif
 
 int run_bluetooth_diagnostics() {
     auto bridge = openhaylou::desktop::platform::create_platform_system_bridge();
@@ -402,13 +416,21 @@ int main(int argc, char** argv) {
             SDL_PushEvent(&wake);
         }
     });
-    controller.start(phon::ModelId::S40);
+    controller.start(openhaylou::desktop::CoreController::default_initial_demo_model());
     if (!ufw_override.empty()) {
         controller.post_inspect_ufw_path(ufw_override);
     }
 
     openhaylou::desktop::ui::DesktopStudioUi app_ui(controller);
     app_ui.set_theme(initial_theme);
+    app_ui.set_clipboard_handler([](std::string_view text) {
+        std::string tmp(text);
+        SDL_SetClipboardText(tmp.c_str());
+    });
+    app_ui.set_open_url_handler([](std::string_view url) {
+        std::string tmp(url);
+        SDL_OpenURL(tmp.c_str());
+    });
     app_ui.initialize();
 
     SDL_Texture* frame_tex = nullptr;
@@ -493,7 +515,13 @@ int main(int argc, char** argv) {
                                 dirty = true;
                             }
                         } else if (ev.key.key == SDLK_ESCAPE) {
-                            running = false;
+                            if (app_ui.has_open_modal()) {
+                                if (app_ui.on_key_special(false, false, true, false)) {
+                                    dirty = true;
+                                }
+                            } else {
+                                running = false;
+                            }
                         }
                         break;
                     default:
@@ -583,7 +611,7 @@ int main(int argc, char** argv) {
                 nullptr,
                 cairo_image_surface_get_data(cairo_surf),
                 cairo_image_surface_get_stride(cairo_surf));
-            dirty = false;
+            dirty = app_ui.is_animating();
         }
 
         if (frame_tex) {

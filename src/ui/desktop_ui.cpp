@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <sstream>
 
 namespace openhaylou::desktop::ui {
 
@@ -228,6 +229,120 @@ DesktopStudioUi::DesktopStudioUi(CoreController& controller)
 
 bool DesktopStudioUi::initialize() {
     return text_.initialize(controller_.font_candidates());
+}
+
+void DesktopStudioUi::switch_tab_animated(NavTab tab) noexcept {
+    if (active_tab_ != tab) {
+        active_tab_ = tab;
+        tab_transition_progress_ = 0.0;
+        animating_now_ = true;
+    }
+}
+
+bool DesktopStudioUi::is_animating() const noexcept {
+    return animating_now_;
+}
+
+double DesktopStudioUi::collapsible_progress(std::string_view id, bool default_expanded) {
+    auto it = collapsibles_.find(std::string(id));
+    if (it == collapsibles_.end()) {
+        CollapsibleState st{};
+        st.initialized = true;
+        st.expanded = default_expanded;
+        st.progress = default_expanded ? 1.0 : 0.0;
+        it = collapsibles_.emplace(std::string(id), st).first;
+    }
+    const double target = it->second.expanded ? 1.0 : 0.0;
+    const double diff = target - it->second.progress;
+    if (std::abs(diff) < 0.002) {
+        it->second.progress = target;
+    } else {
+        const double alpha = 1.0 - std::exp(-18.0 * std::clamp(last_dt_, 0.001, 0.05));
+        it->second.progress += diff * alpha;
+        animating_now_ = true;
+    }
+    return it->second.progress;
+}
+
+bool DesktopStudioUi::is_collapsible_expanded(std::string_view id, bool default_expanded) const {
+    auto it = collapsibles_.find(std::string(id));
+    if (it == collapsibles_.end()) {
+        return default_expanded;
+    }
+    return it->second.expanded;
+}
+
+void DesktopStudioUi::toggle_collapsible(std::string_view id, bool default_expanded) {
+    auto it = collapsibles_.find(std::string(id));
+    if (it == collapsibles_.end()) {
+        CollapsibleState st{};
+        st.initialized = true;
+        st.expanded = !default_expanded;
+        st.progress = default_expanded ? 1.0 : 0.0;
+        collapsibles_.emplace(std::string(id), st);
+    } else {
+        it->second.expanded = !it->second.expanded;
+    }
+    animating_now_ = true;
+}
+
+void DesktopStudioUi::draw_collapsible_header(
+    cairo_t* cr,
+    std::string id,
+    Rect header_r,
+    std::string_view title,
+    std::string_view status_pill,
+    double progress,
+    bool default_expanded,
+    const ThemePalette& p) {
+    const std::string hit_id = "coll_hdr_" + id;
+    const bool hovered = is_hovered(hit_id);
+    if (hovered) {
+        draw_rounded_rect(cr, {header_r.x + 2.0, header_r.y + 2.0, header_r.w - 4.0, header_r.h - 4.0},
+                          LayoutMetrics::kCardRadius - 2.0);
+        set_source(cr, p.bg_hover.with_alpha(0.32));
+        cairo_fill(cr);
+    }
+
+    const double pad = LayoutMetrics::kCardPadding;
+    const double chev_size = 16.0;
+    const double chev_cx = header_r.x + header_r.w - pad - chev_size * 0.5;
+    const double chev_cy = header_r.y + header_r.h * 0.5;
+
+    cairo_save(cr);
+    cairo_translate(cr, chev_cx, chev_cy);
+    cairo_rotate(cr, (progress - 1.0) * (0.5 * kPi));
+    draw_icon(cr, IconId::ChevronDown, -chev_size * 0.5, -chev_size * 0.5, chev_size, p.text_secondary);
+    cairo_restore(cr);
+
+    double title_max_w = header_r.w - 2.0 * pad - 28.0;
+    if (!status_pill.empty()) {
+        const TextStyle pill_ts{FontRole::SansMedium, 11.5, false, 0.0};
+        const std::string fit_pill = text_.ellipsize(status_pill, pill_ts, std::min(160.0, header_r.w * 0.36));
+        const double pw = text_.measure(fit_pill, pill_ts).width + 18.0;
+        const Rect pill_r{header_r.x + header_r.w - pad - 26.0 - pw, header_r.y + (header_r.h - 24.0) * 0.5, pw, 24.0};
+        draw_rounded_rect(cr, pill_r, LayoutMetrics::kBadgeRadius);
+        set_source(cr, p.bg_raised);
+        cairo_fill(cr);
+        text_.draw_in_row(cr, fit_pill, pill_r.x + 9.0, pill_r.y, pill_r.h, pill_ts, p.text_secondary);
+        title_max_w = std::max(80.0, pill_r.x - (header_r.x + pad) - 12.0);
+    }
+
+    const TextStyle title_ts{FontRole::SansMedium, 15.5, false, 0.0};
+    const std::string fit_title = text_.ellipsize(title, title_ts, title_max_w);
+    text_.draw_in_row(cr, fit_title, header_r.x + pad, header_r.y, header_r.h, title_ts, p.text_primary);
+
+    if (progress > 0.01) {
+        cairo_move_to(cr, header_r.x + pad, header_r.y + header_r.h);
+        cairo_line_to(cr, header_r.x + header_r.w - pad, header_r.y + header_r.h);
+        set_source(cr, p.hairline.with_alpha(p.hairline.a * progress));
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+    }
+
+    register_hit(hit_id, header_r, [this, key = std::move(id), default_expanded]() {
+        toggle_collapsible(key, default_expanded);
+    });
 }
 
 void DesktopStudioUi::cancel_drag() {
@@ -461,6 +576,38 @@ void DesktopStudioUi::draw_slider(
 }
 
 void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
+    const auto now = std::chrono::steady_clock::now();
+    if (has_frame_time_) {
+        const double raw_dt = std::chrono::duration<double>(now - last_frame_time_).count();
+        last_dt_ = std::clamp(raw_dt, 0.001, 0.05);
+    } else {
+        has_frame_time_ = true;
+        last_dt_ = 1.0 / 60.0;
+    }
+    last_frame_time_ = now;
+    animating_now_ = false;
+
+    if (tab_transition_progress_ < 0.999) {
+        const double alpha = 1.0 - std::exp(-20.0 * last_dt_);
+        tab_transition_progress_ += (1.0 - tab_transition_progress_) * alpha;
+        if (tab_transition_progress_ >= 0.995) {
+            tab_transition_progress_ = 1.0;
+        } else {
+            animating_now_ = true;
+        }
+    }
+
+    const bool any_modal_open =
+        logs_modal_open_ || update_modal_open_ || (confirm_dialog_ != ConfirmDialogKind::None);
+    const double modal_target = any_modal_open ? 1.0 : 0.0;
+    if (std::abs(modal_target - modal_transition_progress_) < 0.005) {
+        modal_transition_progress_ = modal_target;
+    } else {
+        const double alpha = 1.0 - std::exp(-22.0 * last_dt_);
+        modal_transition_progress_ += (modal_target - modal_transition_progress_) * alpha;
+        animating_now_ = true;
+    }
+
     hit_regions_.clear();
     slider_zones_.clear();
     eq_zone_ = EqDragZone{};
@@ -499,6 +646,18 @@ void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
         content_y += 56.0;
     }
 
+    // Dismissible GitHub Releases update available banner
+    const bool has_update_offer =
+        (snap.update_summary.app_update.available || snap.update_summary.fw_update.available) &&
+        !snap.update_banner_dismissed &&
+        !(snap.update_summary.app_update.tag_name == snap.skipped_app_tag &&
+          snap.update_summary.fw_update.tag_name == snap.skipped_fw_tag);
+    if (has_update_offer) {
+        const Rect upd_banner{content_x, content_y, content_w, 44.0};
+        render_update_available_banner(cr, upd_banner, snap, p);
+        content_y += 56.0;
+    }
+
     const Rect content_rect{
         content_x,
         content_y,
@@ -509,6 +668,13 @@ void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
     if (snap.firmware_flavor != phon::FirmwareFlavor::Phon &&
         (active_tab_ == NavTab::Studio || active_tab_ == NavTab::SmartAnc)) {
         active_tab_ = NavTab::Sound;
+    }
+
+    const bool animate_tab = (tab_transition_progress_ < 0.999);
+    if (animate_tab) {
+        cairo_save(cr);
+        cairo_push_group(cr);
+        cairo_translate(cr, 0.0, (1.0 - tab_transition_progress_) * 6.0);
     }
 
     switch (active_tab_) {
@@ -532,7 +698,25 @@ void DesktopStudioUi::render(cairo_t* cr, double logical_w, double logical_h) {
             break;
     }
 
-    if (!pending_tooltip_text_.empty()) {
+    if (animate_tab) {
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, 0.72 + 0.28 * tab_transition_progress_);
+        cairo_restore(cr);
+    }
+
+    if (any_modal_open) {
+        hit_regions_.clear();
+        slider_zones_.clear();
+        if (confirm_dialog_ != ConfirmDialogKind::None) {
+            render_confirm_modal(cr, logical_w, logical_h, snap, p);
+        } else if (logs_modal_open_) {
+            render_device_logs_modal(cr, logical_w, logical_h, snap, p);
+        } else if (update_modal_open_) {
+            render_update_modal(cr, logical_w, logical_h, snap, p);
+        }
+    }
+
+    if (!pending_tooltip_text_.empty() && !any_modal_open) {
         const TextStyle tt_ts{FontRole::SansRegular, 12.0, false, 0.0};
         const double tw = text_.measure(pending_tooltip_text_, tt_ts).width + 16.0;
         const double th = 24.0;
@@ -640,7 +824,7 @@ void DesktopStudioUi::render_sidebar(cairo_t* cr, Rect r, const UiSnapshot& snap
         const NavTab target = item.tab;
         register_hit(id, row, [this, target]() {
             editing_name_ = false;
-            active_tab_ = target;
+            switch_tab_animated(target);
         });
         y += LayoutMetrics::kNavRowHeight + LayoutMetrics::kNavRowGap;
     }
@@ -709,7 +893,7 @@ void DesktopStudioUi::render_sidebar(cairo_t* cr, Rect r, const UiSnapshot& snap
 
     register_hit("sidebar_device_card", dev_box, [this]() {
         editing_name_ = false;
-        active_tab_ = NavTab::Devices;
+        switch_tab_animated(NavTab::Devices);
     });
 }
 
@@ -1022,7 +1206,7 @@ void DesktopStudioUi::render_device_hero_strip(
         "Switch device",
         ButtonVisual::Secondary,
         p,
-        [this]() { active_tab_ = NavTab::Devices; });
+        [this]() { switch_tab_animated(NavTab::Devices); });
 }
 
 void DesktopStudioUi::render_equalizer_card(
@@ -1349,7 +1533,7 @@ void DesktopStudioUi::render_sound_tab(
                 "Smart ANC Lab",
                 ButtonVisual::Secondary,
                 p,
-                [this]() { active_tab_ = NavTab::SmartAnc; });
+                [this]() { switch_tab_animated(NavTab::SmartAnc); });
         }
 
         struct ModeBtn {
@@ -1515,236 +1699,309 @@ void DesktopStudioUi::render_smart_anc_tab(
     double right_y = r.y - smart_anc_scroll_y_;
 
     // --- LEFT COLUMN ---
-    // 1. Quiet Room & Adaptive Gain
+    const double hdr_h = 44.0;
+    // 1. Quiet Room & Adaptive Gain (primary Smart ANC card: expanded by default)
     if (has_quiet) {
-        const double card_h = 216.0;
+        const double prog = collapsible_progress("sa_quiet", true);
+        const double body_h = 180.0;
+        const double card_h = hdr_h + prog * body_h;
         const Rect card{r.x, left_y, half_w, card_h};
         draw_card(cr, card, p);
-        text_.draw(cr, "Quiet Room & Gain", card.x + pad, card.y + 26.0,
-                   {FontRole::SansMedium, 15.5, false, 0.0}, p.text_primary);
-
         const int eff_ff_pct = static_cast<int>(std::lround((telem.eff_ff_q14 * 100.0) / 16384.0));
         const int eff_fb_pct = static_cast<int>(std::lround((telem.eff_fb_q14 * 100.0) / 16384.0));
-        const std::string telem_str = "Eff FF " + std::to_string(eff_ff_pct) + "% · FB " +
-                                      std::to_string(eff_fb_pct) + "% | LF " +
-                                      std::to_string(static_cast<int>(telem.ambient_lf_db)) + " dB";
-        text_.draw_right_in_row(cr, telem_str, card.x + card.w - pad, card.y + 8.0, 24.0,
-                                {FontRole::SansRegular, 12.0, false, 0.0}, p.text_muted);
+        const std::string telem_str = "FF " + std::to_string(eff_ff_pct) + "% · FB " + std::to_string(eff_fb_pct) + "%";
+        draw_collapsible_header(cr, "sa_quiet", {card.x, card.y, card.w, hdr_h},
+                                "Quiet Room & Gain", telem_str, prog, true, p);
 
-        struct QRBtn { phon::PhonQuietRoomMode mode; const char* lbl; };
-        const QRBtn presets[5] = {
-            {phon::PhonQuietRoomMode::Auto, "Auto"},
-            {phon::PhonQuietRoomMode::Deep, "Deep"},
-            {phon::PhonQuietRoomMode::Balanced, "Balanced"},
-            {phon::PhonQuietRoomMode::QuietRoom, "Quiet"},
-            {phon::PhonQuietRoomMode::ManualGeek, "Geek"},
-        };
-        const double bw = (card.w - 2.0 * pad - 4.0 * 6.0) / 5.0;
-        for (int i = 0; i < 5; ++i) {
-            const auto pm = presets[i].mode;
-            draw_button(
-                cr, "sa_qr_" + std::to_string(i),
-                {card.x + pad + i * (bw + 6.0), card.y + 38.0, bw, 30.0},
-                presets[i].lbl,
-                cfg.quiet_room_mode == pm ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-                p,
-                [this, cfg, pm]() {
+        if (prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, card.x + 1.0, card.y + hdr_h, card.w - 2.0, std::max(0.0, card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (prog < 0.995) {
+                cairo_push_group(cr);
+            }
+
+            const double by = card.y + hdr_h + 8.0;
+            struct QRBtn { phon::PhonQuietRoomMode mode; const char* lbl; };
+            const QRBtn presets[5] = {
+                {phon::PhonQuietRoomMode::Auto, "Auto"},
+                {phon::PhonQuietRoomMode::Deep, "Deep"},
+                {phon::PhonQuietRoomMode::Balanced, "Balanced"},
+                {phon::PhonQuietRoomMode::QuietRoom, "Quiet"},
+                {phon::PhonQuietRoomMode::ManualGeek, "Geek"},
+            };
+            const double bw = (card.w - 2.0 * pad - 4.0 * 6.0) / 5.0;
+            for (int i = 0; i < 5; ++i) {
+                const auto pm = presets[i].mode;
+                draw_button(
+                    cr, "sa_qr_" + std::to_string(i),
+                    {card.x + pad + i * (bw + 6.0), by, bw, 30.0},
+                    presets[i].lbl,
+                    cfg.quiet_room_mode == pm ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                    p,
+                    [this, cfg, pm]() {
+                        auto next = cfg;
+                        next.quiet_room_mode = pm;
+                        controller_.post_set_smart_anc_config(next);
+                    });
+            }
+
+            const double ff_pct = (cfg.manual_ff_q14 * 100.0) / 16384.0;
+            const double fb_pct = (cfg.manual_fb_q14 * 100.0) / 16384.0;
+            draw_slider(
+                cr, "sa_ff_gain", {card.x + pad, by + 40.0, card.w - 2.0 * pad, 34.0},
+                "Manual FF Gain (Geek)", std::to_string(static_cast<int>(std::lround(ff_pct))) + "%",
+                ff_pct, 0.0, 100.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
                     auto next = cfg;
-                    next.quiet_room_mode = pm;
-                    controller_.post_set_smart_anc_config(next);
+                    next.quiet_room_mode = phon::PhonQuietRoomMode::ManualGeek;
+                    next.manual_ff_q14 = static_cast<uint16_t>(std::clamp(std::lround((val / 100.0) * 16384.0), 0L, 16384L));
+                    commit_cfg(next, commit);
                 });
-        }
+            draw_slider(
+                cr, "sa_fb_gain", {card.x + pad, by + 82.0, card.w - 2.0 * pad, 34.0},
+                "Manual FB Gain (Geek)", std::to_string(static_cast<int>(std::lround(fb_pct))) + "%",
+                fb_pct, 0.0, 100.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
+                    auto next = cfg;
+                    next.quiet_room_mode = phon::PhonQuietRoomMode::ManualGeek;
+                    next.manual_fb_q14 = static_cast<uint16_t>(std::clamp(std::lround((val / 100.0) * 16384.0), 0L, 16384L));
+                    commit_cfg(next, commit);
+                });
+            draw_slider(
+                cr, "sa_min_fb", {card.x + pad, by + 124.0, card.w - 2.0 * pad, 34.0},
+                "Quiet Room Min FB Floor", std::to_string(cfg.quiet_min_fb_pct) + "%",
+                static_cast<double>(cfg.quiet_min_fb_pct), 10.0, 100.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
+                    auto next = cfg;
+                    next.quiet_min_fb_pct = static_cast<uint8_t>(std::clamp(std::lround(val), 10L, 100L));
+                    commit_cfg(next, commit);
+                });
 
-        const double ff_pct = (cfg.manual_ff_q14 * 100.0) / 16384.0;
-        const double fb_pct = (cfg.manual_fb_q14 * 100.0) / 16384.0;
-        draw_slider(
-            cr, "sa_ff_gain", {card.x + pad, card.y + 78.0, card.w - 2.0 * pad, 34.0},
-            "Manual FF Gain (Geek)", std::to_string(static_cast<int>(std::lround(ff_pct))) + "%",
-            ff_pct, 0.0, 100.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.quiet_room_mode = phon::PhonQuietRoomMode::ManualGeek;
-                next.manual_ff_q14 = static_cast<uint16_t>(std::clamp(std::lround((val / 100.0) * 16384.0), 0L, 16384L));
-                commit_cfg(next, commit);
-            });
-        draw_slider(
-            cr, "sa_fb_gain", {card.x + pad, card.y + 120.0, card.w - 2.0 * pad, 34.0},
-            "Manual FB Gain (Geek)", std::to_string(static_cast<int>(std::lround(fb_pct))) + "%",
-            fb_pct, 0.0, 100.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.quiet_room_mode = phon::PhonQuietRoomMode::ManualGeek;
-                next.manual_fb_q14 = static_cast<uint16_t>(std::clamp(std::lround((val / 100.0) * 16384.0), 0L, 16384L));
-                commit_cfg(next, commit);
-            });
-        draw_slider(
-            cr, "sa_min_fb", {card.x + pad, card.y + 162.0, card.w - 2.0 * pad, 34.0},
-            "Quiet Room Min FB Floor", std::to_string(cfg.quiet_min_fb_pct) + "%",
-            static_cast<double>(cfg.quiet_min_fb_pct), 10.0, 100.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.quiet_min_fb_pct = static_cast<uint8_t>(std::clamp(std::lround(val), 10L, 100L));
-                commit_cfg(next, commit);
-            });
+            if (prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, prog);
+            }
+            cairo_restore(cr);
+            if (prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
+        }
 
         left_y += card_h + gap;
     }
 
-    // 2. Wind & Hood Mitigation
+    // 2. Wind & Hood Mitigation (advanced tuning: collapsed by default)
     if (has_wind || has_hood) {
-        const double card_h = (has_wind && has_hood) ? 216.0 : 124.0;
+        const double prog = collapsible_progress("sa_wind_hood", false);
+        const double body_h = (has_wind && has_hood) ? 176.0 : 90.0;
+        const double card_h = hdr_h + prog * body_h;
         const Rect card{r.x, left_y, half_w, card_h};
         draw_card(cr, card, p);
-        text_.draw(cr, "Wind & Hood Mitigation", card.x + pad, card.y + 26.0,
-                   {FontRole::SansMedium, 15.5, false, 0.0}, p.text_primary);
+        const char* wh_pill = (cfg.wind_mode == phon::PhonWindMode::Off && cfg.hood_mode == phon::PhonHoodMode::Off)
+            ? "Off"
+            : "Active";
+        draw_collapsible_header(cr, "sa_wind_hood", {card.x, card.y, card.w, hdr_h},
+                                "Wind & Hood Mitigation", wh_pill, prog, false, p);
 
-        double cy = card.y + 38.0;
-        if (has_wind) {
-            const double bw = 58.0;
-            const char* wlbl[3] = {"Off", "Auto", "Cut"};
-            for (int i = 0; i < 3; ++i) {
-                const auto wm = static_cast<phon::PhonWindMode>(i);
-                draw_button(
-                    cr, "sa_wind_m_" + std::to_string(i),
-                    {card.x + pad + i * (bw + 6.0), cy, bw, 28.0},
-                    wlbl[i],
-                    cfg.wind_mode == wm ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-                    p,
-                    [this, cfg, wm]() {
+        if (prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, card.x + 1.0, card.y + hdr_h, card.w - 2.0, std::max(0.0, card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (prog < 0.995) {
+                cairo_push_group(cr);
+            }
+
+            double cy = card.y + hdr_h + 8.0;
+            if (has_wind) {
+                const double bw = 58.0;
+                const char* wlbl[3] = {"Off", "Auto", "Cut"};
+                for (int i = 0; i < 3; ++i) {
+                    const auto wm = static_cast<phon::PhonWindMode>(i);
+                    draw_button(
+                        cr, "sa_wind_m_" + std::to_string(i),
+                        {card.x + pad + i * (bw + 6.0), cy, bw, 28.0},
+                        wlbl[i],
+                        cfg.wind_mode == wm ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                        p,
+                        [this, cfg, wm]() {
+                            auto next = cfg;
+                            next.wind_mode = wm;
+                            controller_.post_set_smart_anc_config(next);
+                        });
+                }
+                const double gx = card.x + pad + 3.0 * (bw + 6.0) + 10.0;
+                const double gw = card.x + card.w - pad - gx;
+                text_.draw(cr, "Wind " + std::to_string(telem.wind_level_pct) + "%",
+                           gx, cy + 11.0, {FontRole::SansRegular, 12.0, false, 0.0}, p.text_secondary);
+                draw_meter(gx, cy + 19.0, gw, telem.wind_level_pct / 100.0, p.accent);
+
+                draw_slider(
+                    cr, "sa_wind_sens", {card.x + pad, cy + 34.0, card.w - 2.0 * pad, 34.0},
+                    "Wind Sensitivity", std::to_string(cfg.wind_sens) + "%",
+                    static_cast<double>(cfg.wind_sens), 0.0, 100.0, p,
+                    [cfg, commit_cfg](double val, bool commit) {
                         auto next = cfg;
-                        next.wind_mode = wm;
-                        controller_.post_set_smart_anc_config(next);
+                        next.wind_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
+                        commit_cfg(next, commit);
+                    });
+                cy += 84.0;
+            }
+            if (has_hood) {
+                const double bw = 58.0;
+                const char* hlbl[3] = {"Off", "Auto", "On"};
+                for (int i = 0; i < 3; ++i) {
+                    const auto hm = static_cast<phon::PhonHoodMode>(i);
+                    draw_button(
+                        cr, "sa_hood_m_" + std::to_string(i),
+                        {card.x + pad + i * (bw + 6.0), cy, bw, 28.0},
+                        hlbl[i],
+                        cfg.hood_mode == hm ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                        p,
+                        [this, cfg, hm]() {
+                            auto next = cfg;
+                            next.hood_mode = hm;
+                            controller_.post_set_smart_anc_config(next);
+                        });
+                }
+                const double gx = card.x + pad + 3.0 * (bw + 6.0) + 10.0;
+                const double gw = card.x + card.w - pad - gx;
+                text_.draw(cr, "Hood " + std::to_string(telem.hood_level_pct) + "%",
+                           gx, cy + 11.0, {FontRole::SansRegular, 12.0, false, 0.0}, p.text_secondary);
+                draw_meter(gx, cy + 19.0, gw, telem.hood_level_pct / 100.0, p.accent);
+
+                draw_slider(
+                    cr, "sa_hood_sens", {card.x + pad, cy + 34.0, card.w - 2.0 * pad, 34.0},
+                    "Hood Rustle Sensitivity", std::to_string(cfg.hood_sens) + "%",
+                    static_cast<double>(cfg.hood_sens), 0.0, 100.0, p,
+                    [cfg, commit_cfg](double val, bool commit) {
+                        auto next = cfg;
+                        next.hood_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
+                        commit_cfg(next, commit);
                     });
             }
-            const double gx = card.x + pad + 3.0 * (bw + 6.0) + 10.0;
-            const double gw = card.x + card.w - pad - gx;
-            text_.draw(cr, "Wind " + std::to_string(telem.wind_level_pct) + "%",
-                       gx, cy + 11.0, {FontRole::SansRegular, 12.0, false, 0.0}, p.text_secondary);
-            draw_meter(gx, cy + 19.0, gw, telem.wind_level_pct / 100.0, p.accent);
 
-            draw_slider(
-                cr, "sa_wind_sens", {card.x + pad, cy + 34.0, card.w - 2.0 * pad, 34.0},
-                "Wind Sensitivity", std::to_string(cfg.wind_sens) + "%",
-                static_cast<double>(cfg.wind_sens), 0.0, 100.0, p,
-                [cfg, commit_cfg](double val, bool commit) {
-                    auto next = cfg;
-                    next.wind_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
-                    commit_cfg(next, commit);
-                });
-            cy += 84.0;
-        }
-        if (has_hood) {
-            const double bw = 58.0;
-            const char* hlbl[3] = {"Off", "Auto", "On"};
-            for (int i = 0; i < 3; ++i) {
-                const auto hm = static_cast<phon::PhonHoodMode>(i);
-                draw_button(
-                    cr, "sa_hood_m_" + std::to_string(i),
-                    {card.x + pad + i * (bw + 6.0), cy, bw, 28.0},
-                    hlbl[i],
-                    cfg.hood_mode == hm ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-                    p,
-                    [this, cfg, hm]() {
-                        auto next = cfg;
-                        next.hood_mode = hm;
-                        controller_.post_set_smart_anc_config(next);
-                    });
+            if (prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, prog);
             }
-            const double gx = card.x + pad + 3.0 * (bw + 6.0) + 10.0;
-            const double gw = card.x + card.w - pad - gx;
-            text_.draw(cr, "Hood " + std::to_string(telem.hood_level_pct) + "%",
-                       gx, cy + 11.0, {FontRole::SansRegular, 12.0, false, 0.0}, p.text_secondary);
-            draw_meter(gx, cy + 19.0, gw, telem.hood_level_pct / 100.0, p.accent);
-
-            draw_slider(
-                cr, "sa_hood_sens", {card.x + pad, cy + 34.0, card.w - 2.0 * pad, 34.0},
-                "Hood Rustle Sensitivity", std::to_string(cfg.hood_sens) + "%",
-                static_cast<double>(cfg.hood_sens), 0.0, 100.0, p,
-                [cfg, commit_cfg](double val, bool commit) {
-                    auto next = cfg;
-                    next.hood_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
-                    commit_cfg(next, commit);
-                });
+            cairo_restore(cr);
+            if (prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
         }
         left_y += card_h + gap;
     }
 
-    // 3. Transparency 2.0 & Speak-to-Chat
+    // 3. Transparency 2.0 & Speak-to-Chat (advanced tuning: collapsed by default)
     if (has_trans || has_speak) {
-        const double card_h = (has_trans && has_speak) ? 246.0 : 136.0;
+        const double prog = collapsible_progress("sa_transparency", false);
+        const double body_h = (has_trans && has_speak) ? 204.0 : 104.0;
+        const double card_h = hdr_h + prog * body_h;
         const Rect card{r.x, left_y, half_w, card_h};
         draw_card(cr, card, p);
-        text_.draw(cr, "Transparency 2.0 & Speak-to-Chat", card.x + pad, card.y + 26.0,
-                   {FontRole::SansMedium, 15.5, false, 0.0}, p.text_primary);
+        const char* tr_pill = cfg.speak_to_chat_en
+            ? "Speak-to-Chat"
+            : (cfg.trans_profile == phon::PhonTransProfile::VoiceBoost ? "Voice Boost"
+                : (cfg.trans_profile == phon::PhonTransProfile::CustomGain ? "Custom" : "Natural"));
+        draw_collapsible_header(cr, "sa_transparency", {card.x, card.y, card.w, hdr_h},
+                                "Transparency 2.0 & Speak-to-Chat", tr_pill, prog, false, p);
 
-        double cy = card.y + 38.0;
-        if (has_trans) {
-            const char* tlbl[3] = {"Natural", "Voice Boost", "Custom Gain"};
-            const double bw = (card.w - 2.0 * pad - 12.0) / 3.0;
-            for (int i = 0; i < 3; ++i) {
-                const auto tp = static_cast<phon::PhonTransProfile>(i);
-                draw_button(
-                    cr, "sa_tp_" + std::to_string(i),
-                    {card.x + pad + i * (bw + 6.0), cy, bw, 28.0},
-                    tlbl[i],
-                    cfg.trans_profile == tp ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-                    p,
-                    [this, cfg, tp]() {
+        if (prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, card.x + 1.0, card.y + hdr_h, card.w - 2.0, std::max(0.0, card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (prog < 0.995) {
+                cairo_push_group(cr);
+            }
+
+            double cy = card.y + hdr_h + 8.0;
+            if (has_trans) {
+                const char* tlbl[3] = {"Natural", "Voice Boost", "Custom Gain"};
+                const double bw = (card.w - 2.0 * pad - 12.0) / 3.0;
+                for (int i = 0; i < 3; ++i) {
+                    const auto tp = static_cast<phon::PhonTransProfile>(i);
+                    draw_button(
+                        cr, "sa_tp_" + std::to_string(i),
+                        {card.x + pad + i * (bw + 6.0), cy, bw, 28.0},
+                        tlbl[i],
+                        cfg.trans_profile == tp ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                        p,
+                        [this, cfg, tp]() {
+                            auto next = cfg;
+                            next.trans_profile = tp;
+                            controller_.post_set_smart_anc_config(next);
+                        });
+                }
+                const double tg_pct = (cfg.trans_gain_q14 * 100.0) / 16384.0;
+                draw_slider(
+                    cr, "sa_trans_gain", {card.x + pad, cy + 34.0, card.w - 2.0 * pad, 34.0},
+                    "Transparency Gain", std::to_string(static_cast<int>(std::lround(tg_pct))) + "%",
+                    tg_pct, 0.0, 150.0, p,
+                    [cfg, commit_cfg](double val, bool commit) {
                         auto next = cfg;
-                        next.trans_profile = tp;
+                        next.trans_profile = phon::PhonTransProfile::CustomGain;
+                        next.trans_gain_q14 = static_cast<uint16_t>(std::clamp(std::lround((val / 100.0) * 16384.0), 0L, 24576L));
+                        commit_cfg(next, commit);
+                    });
+                cy += 76.0;
+            }
+            if (has_speak) {
+                draw_toggle_row(
+                    cr, "sa_speak_en", {card.x + pad - 6.0, cy, card.w - 2.0 * pad + 12.0, 34.0},
+                    "Speak-to-Chat", "", cfg.speak_to_chat_en, p,
+                    [this, cfg]() {
+                        auto next = cfg;
+                        next.speak_to_chat_en = !cfg.speak_to_chat_en;
                         controller_.post_set_smart_anc_config(next);
                     });
+                const double col_w = (card.w - 2.0 * pad - 16.0) / 3.0;
+                draw_slider(
+                    cr, "sa_speak_sens", {card.x + pad, cy + 40.0, col_w, 34.0},
+                    "Sens", std::to_string(cfg.speak_sens) + "%",
+                    static_cast<double>(cfg.speak_sens), 0.0, 100.0, p,
+                    [cfg, commit_cfg](double val, bool commit) {
+                        auto next = cfg;
+                        next.speak_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
+                        commit_cfg(next, commit);
+                    });
+                draw_slider(
+                    cr, "sa_speak_hold", {card.x + pad + col_w + 8.0, cy + 40.0, col_w, 34.0},
+                    "Hold", std::to_string(cfg.speak_hold_s) + " s",
+                    static_cast<double>(cfg.speak_hold_s), 2.0, 20.0, p,
+                    [cfg, commit_cfg](double val, bool commit) {
+                        auto next = cfg;
+                        next.speak_hold_s = static_cast<uint8_t>(std::clamp(std::lround(val), 2L, 20L));
+                        commit_cfg(next, commit);
+                    });
+                draw_slider(
+                    cr, "sa_speak_duck", {card.x + pad + 2.0 * (col_w + 8.0), cy + 40.0, col_w, 34.0},
+                    "Duck", std::to_string(cfg.speak_duck_pct) + "%",
+                    static_cast<double>(cfg.speak_duck_pct), 0.0, 90.0, p,
+                    [cfg, commit_cfg](double val, bool commit) {
+                        auto next = cfg;
+                        next.speak_duck_pct = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 90L));
+                        commit_cfg(next, commit);
+                    });
             }
-            const double tg_pct = (cfg.trans_gain_q14 * 100.0) / 16384.0;
-            draw_slider(
-                cr, "sa_trans_gain", {card.x + pad, cy + 34.0, card.w - 2.0 * pad, 34.0},
-                "Transparency Gain", std::to_string(static_cast<int>(std::lround(tg_pct))) + "%",
-                tg_pct, 0.0, 150.0, p,
-                [cfg, commit_cfg](double val, bool commit) {
-                    auto next = cfg;
-                    next.trans_profile = phon::PhonTransProfile::CustomGain;
-                    next.trans_gain_q14 = static_cast<uint16_t>(std::clamp(std::lround((val / 100.0) * 16384.0), 0L, 24576L));
-                    commit_cfg(next, commit);
-                });
-            cy += 76.0;
-        }
-        if (has_speak) {
-            draw_toggle_row(
-                cr, "sa_speak_en", {card.x + pad - 6.0, cy, card.w - 2.0 * pad + 12.0, 34.0},
-                "Speak-to-Chat", "", cfg.speak_to_chat_en, p,
-                [this, cfg]() {
-                    auto next = cfg;
-                    next.speak_to_chat_en = !cfg.speak_to_chat_en;
-                    controller_.post_set_smart_anc_config(next);
-                });
-            const double col_w = (card.w - 2.0 * pad - 16.0) / 3.0;
-            draw_slider(
-                cr, "sa_speak_sens", {card.x + pad, cy + 40.0, col_w, 34.0},
-                "Sens", std::to_string(cfg.speak_sens) + "%",
-                static_cast<double>(cfg.speak_sens), 0.0, 100.0, p,
-                [cfg, commit_cfg](double val, bool commit) {
-                    auto next = cfg;
-                    next.speak_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
-                    commit_cfg(next, commit);
-                });
-            draw_slider(
-                cr, "sa_speak_hold", {card.x + pad + col_w + 8.0, cy + 40.0, col_w, 34.0},
-                "Hold", std::to_string(cfg.speak_hold_s) + " s",
-                static_cast<double>(cfg.speak_hold_s), 2.0, 20.0, p,
-                [cfg, commit_cfg](double val, bool commit) {
-                    auto next = cfg;
-                    next.speak_hold_s = static_cast<uint8_t>(std::clamp(std::lround(val), 2L, 20L));
-                    commit_cfg(next, commit);
-                });
-            draw_slider(
-                cr, "sa_speak_duck", {card.x + pad + 2.0 * (col_w + 8.0), cy + 40.0, col_w, 34.0},
-                "Duck", std::to_string(cfg.speak_duck_pct) + "%",
-                static_cast<double>(cfg.speak_duck_pct), 0.0, 90.0, p,
-                [cfg, commit_cfg](double val, bool commit) {
-                    auto next = cfg;
-                    next.speak_duck_pct = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 90L));
-                    commit_cfg(next, commit);
-                });
+
+            if (prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, prog);
+            }
+            cairo_restore(cr);
+            if (prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
         }
         left_y += card_h + gap;
     }
@@ -1752,164 +2009,239 @@ void DesktopStudioUi::render_smart_anc_tab(
     // --- RIGHT COLUMN ---
     const double rx = r.x + half_w + gap;
 
-    // 4. Fit / Seal Calibration & Bass Compensation
+    // 4. Fit / Seal Calibration & Bass Compensation (primary Smart ANC card: expanded by default)
     if (has_fit) {
-        const double card_h = 244.0;
+        const double prog = collapsible_progress("sa_fit", true);
+        const double body_h = 204.0;
+        const double card_h = hdr_h + prog * body_h;
         const Rect card{rx, right_y, half_w, card_h};
         draw_card(cr, card, p);
-        text_.draw(cr, "Fit / Seal Calibration", card.x + pad, card.y + 26.0,
-                   {FontRole::SansMedium, 15.5, false, 0.0}, p.text_primary);
-        text_.draw_right_in_row(
-            cr, fit_state_label(fit.fit_state), card.x + card.w - pad, card.y + 8.0, 24.0,
-            {FontRole::SansMedium, 12.5, false, 0.0},
-            fit.fit_state == phon::PhonFitState::Ready ? p.accent : p.text_muted);
+        draw_collapsible_header(cr, "sa_fit", {card.x, card.y, card.w, hdr_h},
+                                "Fit / Seal Calibration", fit_state_label(fit.fit_state), prog, true, p);
 
-        const double bw_cal = (card.w - 2.0 * pad - 14.0 - 68.0) * 0.5;
-        draw_button(
-            cr, "sa_fit_ref", {card.x + pad, card.y + 38.0, bw_cal, 30.0},
-            "Calibrate Reference", ButtonVisual::PrimaryAccent, p,
-            [this, en = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
-                controller_.post_run_fit_calibration(phon::PhonFitCalibAction::CaptureRef, en, mb);
-            });
-        draw_button(
-            cr, "sa_fit_check", {card.x + pad + bw_cal + 7.0, card.y + 38.0, bw_cal, 30.0},
-            "Check Seal", ButtonVisual::Secondary, p,
-            [this, en = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
-                controller_.post_run_fit_calibration(phon::PhonFitCalibAction::RunCheck, en, mb);
-            });
-        draw_button(
-            cr, "sa_fit_reset", {card.x + card.w - pad - 68.0, card.y + 38.0, 68.0, 30.0},
-            "Reset", ButtonVisual::Secondary, p,
-            [this, en = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
-                controller_.post_run_fit_calibration(phon::PhonFitCalibAction::ResetRef, en, mb);
-            });
+        if (prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, card.x + 1.0, card.y + hdr_h, card.w - 2.0, std::max(0.0, card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (prog < 0.995) {
+                cairo_push_group(cr);
+            }
 
-        const double gauge_w = (card.w - 2.0 * pad - 14.0) * 0.5;
-        const std::string l_txt = "Left Seal: " + std::to_string(fit.seal_score_l_pct) + "% (" +
-                                  format_db_x10(fit.leak_l_db_x10) + ")";
-        const std::string r_txt = "Right Seal: " + std::to_string(fit.seal_score_r_pct) + "% (" +
-                                  format_db_x10(fit.leak_r_db_x10) + ")";
-        text_.draw(cr, l_txt, card.x + pad, card.y + 90.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_primary);
-        draw_meter(card.x + pad, card.y + 98.0, gauge_w, fit.seal_score_l_pct / 100.0, p.accent);
-        text_.draw(cr, r_txt, card.x + pad + gauge_w + 14.0, card.y + 90.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_primary);
-        draw_meter(card.x + pad + gauge_w + 14.0, card.y + 98.0, gauge_w, fit.seal_score_r_pct / 100.0, p.accent);
+            const double by = card.y + hdr_h + 8.0;
+            const double bw_cal = (card.w - 2.0 * pad - 14.0 - 68.0) * 0.5;
+            draw_button(
+                cr, "sa_fit_ref", {card.x + pad, by, bw_cal, 30.0},
+                "Calibrate Reference", ButtonVisual::PrimaryAccent, p,
+                [this, en = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
+                    controller_.post_run_fit_calibration(phon::PhonFitCalibAction::CaptureRef, en, mb);
+                });
+            draw_button(
+                cr, "sa_fit_check", {card.x + pad + bw_cal + 7.0, by, bw_cal, 30.0},
+                "Check Seal", ButtonVisual::Secondary, p,
+                [this, en = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
+                    controller_.post_run_fit_calibration(phon::PhonFitCalibAction::RunCheck, en, mb);
+                });
+            draw_button(
+                cr, "sa_fit_reset", {card.x + card.w - pad - 68.0, by, 68.0, 30.0},
+                "Reset", ButtonVisual::Secondary, p,
+                [this, en = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
+                    controller_.post_run_fit_calibration(phon::PhonFitCalibAction::ResetRef, en, mb);
+                });
 
-        draw_toggle_row(
-            cr, "sa_fit_comp_en", {card.x + pad - 6.0, card.y + 114.0, card.w - 2.0 * pad + 12.0, 36.0},
-            "Bass Seal Compensation", "", snap.phon_fit_comp_enabled, p,
-            [this, cur = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
-                controller_.post_run_fit_calibration(phon::PhonFitCalibAction::SetCompCfg, !cur, mb);
-            });
+            const double gauge_w = (card.w - 2.0 * pad - 14.0) * 0.5;
+            const std::string l_txt = "Left Seal: " + std::to_string(fit.seal_score_l_pct) + "% (" +
+                                      format_db_x10(fit.leak_l_db_x10) + ")";
+            const std::string r_txt = "Right Seal: " + std::to_string(fit.seal_score_r_pct) + "% (" +
+                                      format_db_x10(fit.leak_r_db_x10) + ")";
+            text_.draw(cr, l_txt, card.x + pad, by + 50.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_primary);
+            draw_meter(card.x + pad, by + 58.0, gauge_w, fit.seal_score_l_pct / 100.0, p.accent);
+            text_.draw(cr, r_txt, card.x + pad + gauge_w + 14.0, by + 50.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_primary);
+            draw_meter(card.x + pad + gauge_w + 14.0, by + 58.0, gauge_w, fit.seal_score_r_pct / 100.0, p.accent);
 
-        draw_slider(
-            cr, "sa_fit_boost", {card.x + pad, card.y + 158.0, card.w - 2.0 * pad, 34.0},
-            "Max Fit Bass Boost", format_db_x10(snap.phon_fit_max_boost_db_x10),
-            snap.phon_fit_max_boost_db_x10 / 10.0, 1.0, 6.0, p,
-            [this, en = snap.phon_fit_comp_enabled](double val, bool commit) {
-                const uint8_t x10 = static_cast<uint8_t>(std::clamp(std::lround(val * 10.0), 10L, 60L));
-                if (commit) {
-                    controller_.post_run_fit_calibration(phon::PhonFitCalibAction::SetCompCfg, en, x10);
-                } else {
-                    controller_.stage_fit_comp_settings(en, x10);
-                }
-            });
+            draw_toggle_row(
+                cr, "sa_fit_comp_en", {card.x + pad - 6.0, by + 74.0, card.w - 2.0 * pad + 12.0, 36.0},
+                "Bass Seal Compensation", "", snap.phon_fit_comp_enabled, p,
+                [this, cur = snap.phon_fit_comp_enabled, mb = snap.phon_fit_max_boost_db_x10]() {
+                    controller_.post_run_fit_calibration(phon::PhonFitCalibAction::SetCompCfg, !cur, mb);
+                });
 
-        const std::string comp_lbl = "Applied Comp: L " + format_db_x10(fit.applied_comp_l_db_x10) +
-                                     " · R " + format_db_x10(fit.applied_comp_r_db_x10);
-        text_.draw(cr, comp_lbl, card.x + pad, card.y + 224.0,
-                   {FontRole::SansRegular, 12.0, false, 0.0}, p.text_secondary);
+            draw_slider(
+                cr, "sa_fit_boost", {card.x + pad, by + 118.0, card.w - 2.0 * pad, 34.0},
+                "Max Fit Bass Boost", format_db_x10(snap.phon_fit_max_boost_db_x10),
+                snap.phon_fit_max_boost_db_x10 / 10.0, 1.0, 6.0, p,
+                [this, en = snap.phon_fit_comp_enabled](double val, bool commit) {
+                    const uint8_t x10 = static_cast<uint8_t>(std::clamp(std::lround(val * 10.0), 10L, 60L));
+                    if (commit) {
+                        controller_.post_run_fit_calibration(phon::PhonFitCalibAction::SetCompCfg, en, x10);
+                    } else {
+                        controller_.stage_fit_comp_settings(en, x10);
+                    }
+                });
 
+            const std::string comp_lbl = "Applied Comp: L " + format_db_x10(fit.applied_comp_l_db_x10) +
+                                         " · R " + format_db_x10(fit.applied_comp_r_db_x10);
+            text_.draw(cr, comp_lbl, card.x + pad, by + 184.0,
+                       {FontRole::SansRegular, 12.0, false, 0.0}, p.text_secondary);
+
+            if (prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, prog);
+            }
+            cairo_restore(cr);
+            if (prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
+        }
         right_y += card_h + gap;
     }
 
-    // 5. Anti-Shock DRC
+    // 5. Anti-Shock DRC (advanced tuning: collapsed by default)
     if (has_shock) {
-        const double card_h = 104.0;
+        const double prog = collapsible_progress("sa_shock", false);
+        const double body_h = 92.0;
+        const double card_h = hdr_h + prog * body_h;
         const Rect card{rx, right_y, half_w, card_h};
         draw_card(cr, card, p);
-        draw_toggle_row(
-            cr, "sa_shock_en", {card.x + pad - 6.0, card.y + 8.0, card.w - 2.0 * pad + 12.0, 36.0},
-            "Anti-Shock DRC", "", cfg.anti_shock_en, p,
-            [this, cfg]() {
-                auto next = cfg;
-                next.anti_shock_en = !cfg.anti_shock_en;
-                controller_.post_set_smart_anc_config(next);
-            });
-        draw_slider(
-            cr, "sa_shock_sens", {card.x + pad, card.y + 50.0, card.w - 2.0 * pad, 34.0},
-            "Transient Clamp Sensitivity", std::to_string(cfg.anti_shock_sens) + "%",
-            static_cast<double>(cfg.anti_shock_sens), 0.0, 100.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.anti_shock_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
-                commit_cfg(next, commit);
-            });
+        draw_collapsible_header(cr, "sa_shock", {card.x, card.y, card.w, hdr_h},
+                                "Anti-Shock DRC", cfg.anti_shock_en ? "On" : "Off", prog, false, p);
+
+        if (prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, card.x + 1.0, card.y + hdr_h, card.w - 2.0, std::max(0.0, card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (prog < 0.995) {
+                cairo_push_group(cr);
+            }
+
+            const double by = card.y + hdr_h + 4.0;
+            draw_toggle_row(
+                cr, "sa_shock_en", {card.x + pad - 6.0, by, card.w - 2.0 * pad + 12.0, 34.0},
+                "Enable Anti-Shock DRC", "", cfg.anti_shock_en, p,
+                [this, cfg]() {
+                    auto next = cfg;
+                    next.anti_shock_en = !cfg.anti_shock_en;
+                    controller_.post_set_smart_anc_config(next);
+                });
+            draw_slider(
+                cr, "sa_shock_sens", {card.x + pad, by + 40.0, card.w - 2.0 * pad, 34.0},
+                "Transient Clamp Sensitivity", std::to_string(cfg.anti_shock_sens) + "%",
+                static_cast<double>(cfg.anti_shock_sens), 0.0, 100.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
+                    auto next = cfg;
+                    next.anti_shock_sens = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
+                    commit_cfg(next, commit);
+                });
+
+            if (prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, prog);
+            }
+            cairo_restore(cr);
+            if (prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
+        }
         right_y += card_h + gap;
     }
 
-    // 6. Dynamic Hum Eliminator & Telemetry
+    // 6. Dynamic Hum Eliminator & Telemetry (advanced tuning: collapsed by default)
     if (has_hum) {
-        const double card_h = 294.0;
+        const double prog = collapsible_progress("sa_hum", false);
+        const double body_h = 282.0;
+        const double card_h = hdr_h + prog * body_h;
         const Rect card{rx, right_y, half_w, card_h};
         draw_card(cr, card, p);
-        draw_toggle_row(
-            cr, "sa_hum_en", {card.x + pad - 6.0, card.y + 8.0, card.w - 2.0 * pad + 12.0, 36.0},
-            "Dynamic Hum Eliminator", "", cfg.hum_en, p,
-            [this, cfg]() {
-                auto next = cfg;
-                next.hum_en = !cfg.hum_en;
-                controller_.post_set_smart_anc_config(next);
-            });
+        const std::string hum_pill = cfg.hum_en
+            ? (telem.hum_freq_hz > 0 ? (std::to_string(telem.hum_freq_hz) + " Hz") : "Tracking")
+            : "Off";
+        draw_collapsible_header(cr, "sa_hum", {card.x, card.y, card.w, hdr_h},
+                                "Dynamic Hum Eliminator", hum_pill, prog, false, p);
 
-        const std::string hum_lock = telem.hum_freq_hz > 0
-            ? ("Locked: " + std::to_string(telem.hum_freq_hz) + " Hz (" +
-               format_db_x10(telem.hum_prominence_db_x10) + ")")
-            : "Locked: Unlocked";
-        text_.draw(cr, hum_lock, card.x + pad, card.y + 58.0,
-                   {FontRole::SansMedium, 13.0, false, 0.0},
-                   telem.hum_freq_hz > 0 ? p.accent : p.text_secondary);
+        if (prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, card.x + 1.0, card.y + hdr_h, card.w - 2.0, std::max(0.0, card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (prog < 0.995) {
+                cairo_push_group(cr);
+            }
 
-        draw_slider(
-            cr, "sa_hum_int", {card.x + pad, card.y + 74.0, card.w - 2.0 * pad, 34.0},
-            "Tracker Interval", std::to_string(cfg.hum_interval_ms) + " ms",
-            static_cast<double>(cfg.hum_interval_ms), 40.0, 2000.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.hum_interval_ms = static_cast<uint16_t>(std::clamp(std::lround(val), 40L, 2000L));
-                commit_cfg(next, commit);
-            });
-        draw_slider(
-            cr, "sa_hum_boost", {card.x + pad, card.y + 116.0, card.w - 2.0 * pad, 34.0},
-            "Max Notch Boost", format_db_x10(cfg.hum_max_boost_db_x10),
-            cfg.hum_max_boost_db_x10 / 10.0, 1.0, 6.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.hum_max_boost_db_x10 = static_cast<uint8_t>(std::clamp(std::lround(val * 10.0), 10L, 60L));
-                commit_cfg(next, commit);
-            });
-        draw_slider(
-            cr, "sa_hum_q", {card.x + pad, card.y + 158.0, card.w - 2.0 * pad, 34.0},
-            "Notch Q Factor",
-            std::to_string(cfg.hum_q_x10 / 10) + "." + std::to_string(cfg.hum_q_x10 % 10),
-            cfg.hum_q_x10 / 10.0, 2.0, 10.0, p,
-            [cfg, commit_cfg](double val, bool commit) {
-                auto next = cfg;
-                next.hum_q_x10 = static_cast<uint8_t>(std::clamp(std::lround(val * 10.0), 20L, 100L));
-                commit_cfg(next, commit);
-            });
+            const double by = card.y + hdr_h + 4.0;
+            draw_toggle_row(
+                cr, "sa_hum_en", {card.x + pad - 6.0, by, card.w - 2.0 * pad + 12.0, 34.0},
+                "Enable Hum Eliminator", "", cfg.hum_en, p,
+                [this, cfg]() {
+                    auto next = cfg;
+                    next.hum_en = !cfg.hum_en;
+                    controller_.post_set_smart_anc_config(next);
+                });
 
-        const std::string dma_str = "DMA frames: " + std::to_string(telem.dma_frames) +
-                                    ((telem.state_flags & phon::PhonSmartAncStateFlags::SpeakActive) ? " · Speaking" : "");
-        text_.draw(cr, dma_str, card.x + pad, card.y + 224.0,
-                   {FontRole::SansRegular, 12.0, false, 0.0}, p.text_muted);
+            const std::string hum_lock = telem.hum_freq_hz > 0
+                ? ("Locked: " + std::to_string(telem.hum_freq_hz) + " Hz (" +
+                   format_db_x10(telem.hum_prominence_db_x10) + ")")
+                : "Locked: Unlocked";
+            text_.draw(cr, hum_lock, card.x + pad, by + 50.0,
+                       {FontRole::SansMedium, 13.0, false, 0.0},
+                       telem.hum_freq_hz > 0 ? p.accent : p.text_secondary);
 
-        draw_button(
-            cr, "sa_refresh_telem",
-            {card.x + pad, card.y + 244.0, card.w - 2.0 * pad, 32.0},
-            "Refresh Live Telemetry", ButtonVisual::Secondary, p,
-            [this]() { controller_.post_refresh_smart_anc_telemetry(); },
-            IconId::Refresh);
+            draw_slider(
+                cr, "sa_hum_int", {card.x + pad, by + 66.0, card.w - 2.0 * pad, 34.0},
+                "Tracker Interval", std::to_string(cfg.hum_interval_ms) + " ms",
+                static_cast<double>(cfg.hum_interval_ms), 40.0, 2000.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
+                    auto next = cfg;
+                    next.hum_interval_ms = static_cast<uint16_t>(std::clamp(std::lround(val), 40L, 2000L));
+                    commit_cfg(next, commit);
+                });
+            draw_slider(
+                cr, "sa_hum_boost", {card.x + pad, by + 108.0, card.w - 2.0 * pad, 34.0},
+                "Max Notch Boost", format_db_x10(cfg.hum_max_boost_db_x10),
+                cfg.hum_max_boost_db_x10 / 10.0, 1.0, 6.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
+                    auto next = cfg;
+                    next.hum_max_boost_db_x10 = static_cast<uint8_t>(std::clamp(std::lround(val * 10.0), 10L, 60L));
+                    commit_cfg(next, commit);
+                });
+            draw_slider(
+                cr, "sa_hum_q", {card.x + pad, by + 150.0, card.w - 2.0 * pad, 34.0},
+                "Notch Q Factor",
+                std::to_string(cfg.hum_q_x10 / 10) + "." + std::to_string(cfg.hum_q_x10 % 10),
+                cfg.hum_q_x10 / 10.0, 2.0, 10.0, p,
+                [cfg, commit_cfg](double val, bool commit) {
+                    auto next = cfg;
+                    next.hum_q_x10 = static_cast<uint8_t>(std::clamp(std::lround(val * 10.0), 20L, 100L));
+                    commit_cfg(next, commit);
+                });
 
+            const std::string dma_str = "DMA frames: " + std::to_string(telem.dma_frames) +
+                                        ((telem.state_flags & phon::PhonSmartAncStateFlags::SpeakActive) ? " · Speaking" : "");
+            text_.draw(cr, dma_str, card.x + pad, by + 216.0,
+                       {FontRole::SansRegular, 12.0, false, 0.0}, p.text_muted);
+
+            draw_button(
+                cr, "sa_refresh_telem",
+                {card.x + pad, by + 236.0, card.w - 2.0 * pad, 32.0},
+                "Refresh Live Telemetry", ButtonVisual::Secondary, p,
+                [this]() { controller_.post_refresh_smart_anc_telemetry(); },
+                IconId::Refresh);
+
+            if (prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, prog);
+            }
+            cairo_restore(cr);
+            if (prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
+        }
         right_y += card_h + gap;
     }
 
@@ -1943,9 +2275,30 @@ void DesktopStudioUi::render_controls_tab(
         snap.phon_capabilities &&
         snap.phon_capabilities->has_feature(phon::PhonFeatureFlags::CustomCues);
 
-    const bool compact_top = has_ecosystem && !caps.supports_touch_gestures && !caps.supports_wear_detection && !caps.supports_auto_off_timer && !has_phon_cues;
-    const double top_h = has_ecosystem ? (compact_top ? 136.0 : 396.0) : r.h;
-    const double total_h = has_ecosystem ? (top_h + gap + 206.0 + gap + 368.0 + 12.0) : r.h;
+    const double hdr_h = 48.0;
+    const double mp_prog = has_ecosystem ? collapsible_progress("ctrl_multipoint", false) : 0.0;
+    const double fp_prog = has_ecosystem ? collapsible_progress("ctrl_pairing_proto", false) : 0.0;
+    const double fm_prog = has_ecosystem ? collapsible_progress("ctrl_find_my", false) : 0.0;
+
+    const double mp_card_h = hdr_h + mp_prog * 168.0;
+    const double fp_card_h = hdr_h + fp_prog * 324.0;
+    const double fm_card_h = hdr_h + fm_prog * 324.0;
+    const double eco_row3_h = std::max(fp_card_h, fm_card_h);
+
+    const bool has_touch_ui = caps.supports_touch_gestures || caps.supports_touch_sleep_mode;
+    const double touch_content_h = 72.0 +
+        (caps.supports_touch_gestures ? (static_cast<double>(st.gestures.size()) * 58.0) : 0.0) +
+        (caps.supports_touch_sleep_mode ? 62.0 : 0.0);
+    const double smart_content_h = 72.0 +
+        (caps.supports_wear_detection ? 64.0 : 0.0) +
+        (caps.supports_auto_off_timer ? 80.0 : 0.0) +
+        ((caps.supports_find_device && !has_ecosystem) ? 100.0 : 0.0) +
+        (has_phon_cues ? 108.0 : 0.0);
+    const bool compact_top = has_ecosystem && !has_touch_ui && !caps.supports_wear_detection && !caps.supports_auto_off_timer && !has_phon_cues;
+    const double top_h = has_ecosystem
+        ? (compact_top ? 136.0 : std::max(260.0, std::max(touch_content_h, smart_content_h)))
+        : std::max(r.h, std::max(touch_content_h, smart_content_h));
+    const double total_h = has_ecosystem ? (top_h + gap + mp_card_h + gap + eco_row3_h + 16.0) : top_h;
     controls_max_scroll_ = std::max(0.0, total_h - r.h);
     controls_scroll_y_ = std::clamp(controls_scroll_y_, 0.0, controls_max_scroll_);
 
@@ -1955,17 +2308,18 @@ void DesktopStudioUi::render_controls_tab(
 
     const double y0 = r.y - controls_scroll_y_;
 
-    // Left card: Touch gestures
+    // Left card: Touch gestures & Touch sleep mode
     const Rect touch_card{r.x, y0, half_w, top_h};
     draw_card(cr, touch_card, p);
     text_.draw(cr, "Touch controls", touch_card.x + pad, touch_card.y + 34.0, {FontRole::SansMedium, 17.0, false, 0.0}, p.text_primary);
 
+    double gy = touch_card.y + 56.0;
     if (caps.supports_touch_gestures) {
         const bool is_over_ear = (prof.form_factor == phon::DeviceFormFactor::OverEarHeadphone);
         const char* left_word  = is_over_ear ? "Left earcup"  : "Left earbud";
         const char* right_word = is_over_ear ? "Right earcup" : "Right earbud";
 
-        double gy = touch_card.y + 60.0;
+        gy += 4.0;
         for (size_t i = 0; i < st.gestures.size(); ++i) {
             const auto& g = st.gestures[i];
             const Rect row{touch_card.x + pad, gy, touch_card.w - 2.0 * pad, 50.0};
@@ -1989,7 +2343,24 @@ void DesktopStudioUi::render_controls_tab(
                 [this, right, trig]() { controller_.post_cycle_touch_gesture(right, trig); });
             gy += 58.0;
         }
-    } else {
+    }
+
+    if (caps.supports_touch_sleep_mode) {
+        draw_toggle_row(
+            cr,
+            "ctrl_touch_sleep",
+            {touch_card.x + pad - 8.0, gy, touch_card.w - 2.0 * pad + 16.0, 54.0},
+            "Disable touch panel (Sleep mode)",
+            "Prevents accidental taps on the touch surface",
+            st.touch_sleep_mode_enabled,
+            p,
+            [this, cur = st.touch_sleep_mode_enabled]() {
+                controller_.post_set_touch_sleep_mode(!cur);
+            });
+        gy += 62.0;
+    }
+
+    if (!caps.supports_touch_gestures && !caps.supports_touch_sleep_mode) {
         text_.draw(
             cr,
             "Physical buttons use fixed playback and volume controls",
@@ -2106,330 +2477,414 @@ void DesktopStudioUi::render_controls_tab(
     // =========================================================================
     const double eco_y1 = y0 + top_h + gap;
 
-    // D1: Dual-Device Multipoint (full-width card)
-    const Rect mp_card{r.x, eco_y1, r.w, 206.0};
+    // D1: Dual-Device Multipoint (full-width collapsible card)
+    const Rect mp_card{r.x, eco_y1, r.w, mp_card_h};
     draw_card(cr, mp_card, p);
     const auto& mp = snap.multipoint_state;
-    text_.draw(cr, "Dual-device multipoint", mp_card.x + pad, mp_card.y + 32.0, {FontRole::SansMedium, 16.5, false, 0.0}, p.text_primary);
-    text_.draw(cr, "Instant audio source switching across two connected hosts", mp_card.x + pad, mp_card.y + 52.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
-
-    // Policy segmented pills + Enable pill on top-right
-    const double mp_toggle_x = mp_card.x + mp_card.w - pad - 88.0;
-    draw_button(
-        cr, "eco_mp_enable", {mp_toggle_x, mp_card.y + 15.0, 88.0, 30.0},
-        mp.enabled ? "Enabled" : "Disabled",
-        mp.enabled ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary, p,
-        [this, mp]() { controller_.post_set_phon_multipoint_config(!mp.enabled, mp.policy); });
-
-    const char* mp_pol_labels[3] = {"Call priority", "Last active", "Manual lock"};
-    const double pol_w = 110.0;
-    const double pol_start_x = mp_toggle_x - 16.0 - 3.0 * pol_w - 12.0;
-    for (int i = 0; i < 3; ++i) {
-        const auto pol = static_cast<phon::PhonMultipointPolicy>(i);
-        draw_button(
-            cr, "eco_mp_pol_" + std::to_string(i),
-            {pol_start_x + i * (pol_w + 6.0), mp_card.y + 15.0, pol_w, 30.0},
-            mp_pol_labels[i],
-            mp.policy == pol ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-            p,
-            [this, mp, pol]() { controller_.post_set_phon_multipoint_config(mp.enabled, pol); });
-    }
-
-    // Two side-by-side host slots
-    const double slot_w = (mp_card.w - 2.0 * pad - 14.0) * 0.5;
-    const double slot_y = mp_card.y + 72.0;
-    for (size_t i = 0; i < 2; ++i) {
-        const Rect slot_r{mp_card.x + pad + static_cast<double>(i) * (slot_w + 14.0), slot_y, slot_w, 110.0};
-        const bool present = i < mp.hosts.size();
-        const bool is_connected = present &&
-            (mp.hosts[i].flags & phon::PhonMultipointHostFlags::Connected) != 0;
-        const bool is_active = is_connected && (mp.active_slot == i ||
-            (mp.hosts[i].flags & phon::PhonMultipointHostFlags::ActiveAudioSource) != 0);
-
-        draw_rounded_rect(cr, slot_r, LayoutMetrics::kControlRadius);
-        set_source(cr, p.bg_page);
-        cairo_fill_preserve(cr);
-        set_source(cr, is_active ? p.accent : p.hairline);
-        cairo_set_line_width(cr, is_active ? 1.4 : 1.0);
-        cairo_stroke(cr);
-
-        const std::string host_name = present && !mp.hosts[i].name.empty()
-            ? mp.hosts[i].name
-            : ("Slot " + std::to_string(i + 1) + " · Empty");
-        text_.draw(cr, host_name, slot_r.x + 16.0, slot_r.y + 28.0, {FontRole::SansMedium, 14.0, false, 0.0}, p.text_primary);
-
-        std::string badge_text = "Standby";
-        if (is_active) {
-            badge_text = (mp.hosts[i].flags & phon::PhonMultipointHostFlags::HfpCallActive) != 0
-                ? "Active call"
-                : "Active source";
-        } else if (is_connected) {
-            badge_text = "Connected";
+    int mp_conn_count = 0;
+    for (const auto& h : mp.hosts) {
+        if ((h.flags & phon::PhonMultipointHostFlags::Connected) != 0) {
+            ++mp_conn_count;
         }
-        text_.draw(cr, badge_text, slot_r.x + 16.0, slot_r.y + 48.0,
-                   {FontRole::SansRegular, 12.0, false, 0.0}, is_active ? p.accent : p.text_secondary);
+    }
+    const std::string mp_pill = mp.enabled
+        ? ("Enabled · " + std::to_string(mp_conn_count) + " connected")
+        : "Disabled";
+    draw_collapsible_header(
+        cr, "ctrl_multipoint", {mp_card.x, mp_card.y, mp_card.w, hdr_h},
+        "Dual-device multipoint", mp_pill, mp_prog, false, p);
 
-        if (present && is_connected) {
-            const uint8_t slot_idx = static_cast<uint8_t>(i);
+    if (mp_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, mp_card.x + 1.0, mp_card.y + hdr_h, mp_card.w - 2.0, std::max(0.0, mp_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (mp_prog < 0.995) {
+            cairo_push_group(cr);
+        }
+
+        const double mby = mp_card.y + hdr_h + 12.0;
+        // Policy segmented pills + Enable pill
+        const double mp_toggle_x = mp_card.x + mp_card.w - pad - 88.0;
+        draw_button(
+            cr, "eco_mp_enable", {mp_toggle_x, mby, 88.0, 30.0},
+            mp.enabled ? "Enabled" : "Disabled",
+            mp.enabled ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary, p,
+            [this, mp]() { controller_.post_set_phon_multipoint_config(!mp.enabled, mp.policy); });
+
+        const char* mp_pol_labels[3] = {"Call priority", "Last active", "Manual lock"};
+        const double pol_w = 110.0;
+        const double pol_start_x = mp_toggle_x - 16.0 - 3.0 * pol_w - 12.0;
+        for (int i = 0; i < 3; ++i) {
+            const auto pol = static_cast<phon::PhonMultipointPolicy>(i);
             draw_button(
-                cr, "eco_mp_sw_" + std::to_string(i),
-                {slot_r.x + 16.0, slot_r.y + 66.0, 128.0, 30.0},
-                is_active ? "Active" : "Switch audio",
-                is_active ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary,
+                cr, "eco_mp_pol_" + std::to_string(i),
+                {pol_start_x + i * (pol_w + 6.0), mby, pol_w, 30.0},
+                mp_pol_labels[i],
+                mp.policy == pol ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
                 p,
-                [this, slot_idx]() { controller_.post_switch_phon_multipoint_active(slot_idx); });
-            draw_button(
-                cr, "eco_mp_dc_" + std::to_string(i),
-                {slot_r.x + 152.0, slot_r.y + 66.0, 96.0, 30.0},
-                "Disconnect",
-                ButtonVisual::Secondary,
-                p,
-                [this, slot_idx]() { controller_.post_disconnect_phon_multipoint_host(slot_idx); });
+                [this, mp, pol]() { controller_.post_set_phon_multipoint_config(mp.enabled, pol); });
+        }
+        text_.draw(cr, "Active host switching policy", mp_card.x + pad, mby + 20.0,
+                   {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
+
+        // Two side-by-side host slots
+        const double slot_w = (mp_card.w - 2.0 * pad - 14.0) * 0.5;
+        const double slot_y = mby + 40.0;
+        for (size_t i = 0; i < 2; ++i) {
+            const Rect slot_r{mp_card.x + pad + static_cast<double>(i) * (slot_w + 14.0), slot_y, slot_w, 106.0};
+            const bool present = i < mp.hosts.size();
+            const bool is_connected = present &&
+                (mp.hosts[i].flags & phon::PhonMultipointHostFlags::Connected) != 0;
+            const bool is_active = is_connected && (mp.active_slot == i ||
+                (mp.hosts[i].flags & phon::PhonMultipointHostFlags::ActiveAudioSource) != 0);
+
+            draw_rounded_rect(cr, slot_r, LayoutMetrics::kControlRadius);
+            set_source(cr, p.bg_page);
+            cairo_fill_preserve(cr);
+            set_source(cr, is_active ? p.accent : p.hairline);
+            cairo_set_line_width(cr, is_active ? 1.4 : 1.0);
+            cairo_stroke(cr);
+
+            const std::string host_name = present && !mp.hosts[i].name.empty()
+                ? mp.hosts[i].name
+                : ("Slot " + std::to_string(i + 1) + " · Empty");
+            text_.draw(cr, host_name, slot_r.x + 16.0, slot_r.y + 26.0, {FontRole::SansMedium, 14.0, false, 0.0}, p.text_primary);
+
+            std::string badge_text = "Standby";
+            if (is_active) {
+                badge_text = (mp.hosts[i].flags & phon::PhonMultipointHostFlags::HfpCallActive) != 0
+                    ? "Active call"
+                    : "Active source";
+            } else if (is_connected) {
+                badge_text = "Connected";
+            }
+            text_.draw(cr, badge_text, slot_r.x + 16.0, slot_r.y + 46.0,
+                       {FontRole::SansRegular, 12.0, false, 0.0}, is_active ? p.accent : p.text_secondary);
+
+            if (present && is_connected) {
+                const uint8_t slot_idx = static_cast<uint8_t>(i);
+                draw_button(
+                    cr, "eco_mp_sw_" + std::to_string(i),
+                    {slot_r.x + 16.0, slot_r.y + 64.0, 128.0, 30.0},
+                    is_active ? "Active" : "Switch audio",
+                    is_active ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary,
+                    p,
+                    [this, slot_idx]() { controller_.post_switch_phon_multipoint_active(slot_idx); });
+                draw_button(
+                    cr, "eco_mp_dc_" + std::to_string(i),
+                    {slot_r.x + 152.0, slot_r.y + 64.0, 96.0, 30.0},
+                    "Disconnect",
+                    ButtonVisual::Secondary,
+                    p,
+                    [this, slot_idx]() { controller_.post_disconnect_phon_multipoint_host(slot_idx); });
+            }
+        }
+
+        if (mp_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, mp_prog);
+        }
+        cairo_restore(cr);
+        if (mp_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
         }
     }
 
     // Row 3: D2 Fast Pair & Swift Pair (left) | D3 Find-My Siren & Offline Beacons (right)
     const double eco_y2 = eco_y1 + mp_card.h + gap;
-    const double row3_h = 368.0;
 
     // D2 Card: Fast Pair & Swift Pair
-    const Rect pair_card{r.x, eco_y2, half_w, row3_h};
+    const Rect pair_card{r.x, eco_y2, half_w, fp_card_h};
     draw_card(cr, pair_card, p);
     const auto& pp = snap.pairing_proto;
-    text_.draw(cr, "Fast Pair & Swift Pair", pair_card.x + pad, pair_card.y + 32.0, {FontRole::SansMedium, 16.5, false, 0.0}, p.text_primary);
-    text_.draw(cr, "Proximity pairing for Windows and Android", pair_card.x + pad, pair_card.y + 52.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
+    std::string pp_pill = "Off";
+    if (pp.swift_pair_enabled && pp.fast_pair_enabled) pp_pill = "Swift & Fast Pair";
+    else if (pp.swift_pair_enabled) pp_pill = "Swift Pair";
+    else if (pp.fast_pair_enabled) pp_pill = "Fast Pair";
+    draw_collapsible_header(
+        cr, "ctrl_pairing_proto", {pair_card.x, pair_card.y, pair_card.w, hdr_h},
+        "Fast Pair & Swift Pair", pp_pill, fp_prog, false, p);
 
-    double d2y = pair_card.y + 68.0;
-    draw_toggle_row(
-        cr, "eco_sp_en",
-        {pair_card.x + pad - 8.0, d2y, pair_card.w - 2.0 * pad + 16.0, 44.0},
-        "Microsoft Swift Pair",
-        "Show quick-connect notification on Windows 10/11",
-        pp.swift_pair_enabled, p,
-        [this, pp]() {
-            auto next = pp;
-            next.swift_pair_enabled = !pp.swift_pair_enabled;
-            controller_.post_set_phon_pairing_proto(next);
-        });
-    d2y += 52.0;
+    if (fp_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, pair_card.x + 1.0, pair_card.y + hdr_h, pair_card.w - 2.0, std::max(0.0, pair_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (fp_prog < 0.995) {
+            cairo_push_group(cr);
+        }
 
-    // Swift Pair beacon interval pills
-    text_.draw(cr, "Beacon interval", pair_card.x + pad, d2y + 18.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
-    const uint16_t sp_ints[3] = {150, 250, 500};
-    const char* sp_lbls[3] = {"150 ms", "250 ms", "500 ms"};
-    for (int i = 0; i < 3; ++i) {
-        const uint16_t iv = sp_ints[i];
-        draw_button(
-            cr, "eco_sp_int_" + std::to_string(i),
-            {pair_card.x + pad + 120.0 + i * 82.0, d2y + 2.0, 76.0, 28.0},
-            sp_lbls[i],
-            pp.swift_pair_interval_ms == iv ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-            p,
-            [this, pp, iv]() {
+        double d2y = pair_card.y + hdr_h + 12.0;
+        draw_toggle_row(
+            cr, "eco_sp_en",
+            {pair_card.x + pad - 8.0, d2y, pair_card.w - 2.0 * pad + 16.0, 44.0},
+            "Microsoft Swift Pair",
+            "Show quick-connect notification on Windows 10/11",
+            pp.swift_pair_enabled, p,
+            [this, pp]() {
                 auto next = pp;
-                next.swift_pair_interval_ms = iv;
+                next.swift_pair_enabled = !pp.swift_pair_enabled;
                 controller_.post_set_phon_pairing_proto(next);
             });
+        d2y += 52.0;
+
+        // Swift Pair beacon interval pills
+        text_.draw(cr, "Beacon interval", pair_card.x + pad, d2y + 18.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
+        const uint16_t sp_ints[3] = {150, 250, 500};
+        const char* sp_lbls[3] = {"150 ms", "250 ms", "500 ms"};
+        for (int i = 0; i < 3; ++i) {
+            const uint16_t iv = sp_ints[i];
+            draw_button(
+                cr, "eco_sp_int_" + std::to_string(i),
+                {pair_card.x + pad + 120.0 + i * 82.0, d2y + 2.0, 76.0, 28.0},
+                sp_lbls[i],
+                pp.swift_pair_interval_ms == iv ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                p,
+                [this, pp, iv]() {
+                    auto next = pp;
+                    next.swift_pair_interval_ms = iv;
+                    controller_.post_set_phon_pairing_proto(next);
+                });
+        }
+        d2y += 42.0;
+
+        draw_toggle_row(
+            cr, "eco_fp_en",
+            {pair_card.x + pad - 8.0, d2y, pair_card.w - 2.0 * pad + 16.0, 44.0},
+            "Google Fast Pair (Developer)",
+            "Custom Model ID & write-only Anti-Spoofing key",
+            pp.fast_pair_enabled, p,
+            [this, pp]() {
+                auto next = pp;
+                next.fast_pair_enabled = !pp.fast_pair_enabled;
+                controller_.post_set_phon_pairing_proto(next);
+            });
+        d2y += 52.0;
+
+        // Model ID display + write-only key row
+        char mid_buf[16];
+        std::snprintf(mid_buf, sizeof(mid_buf), "%02X%02X%02X",
+                      pp.fast_pair_model_id[0], pp.fast_pair_model_id[1], pp.fast_pair_model_id[2]);
+        text_.draw(cr, std::string("Model ID: ") + mid_buf, pair_card.x + pad, d2y + 16.0,
+                   {FontRole::MonoMedium, 12.5, true, 0.0}, p.text_primary);
+        text_.draw(cr, pp.fast_pair_key_loaded ? "Key: •••••••••••• (stored)" : "Key: Not loaded",
+                   pair_card.x + pad + 148.0, d2y + 16.0,
+                   {FontRole::SansRegular, 12.5, false, 0.0}, pp.fast_pair_key_loaded ? p.accent : p.text_secondary);
+        d2y += 30.0;
+
+        draw_button(
+            cr, "eco_fp_genkey",
+            {pair_card.x + pad, d2y, 176.0, 32.0},
+            pp.fast_pair_key_loaded ? "Rotate 32B key" : "Generate 32B key",
+            ButtonVisual::Secondary, p,
+            [this]() { controller_.post_generate_demo_fast_pair_key(); });
+        draw_button(
+            cr, "eco_fp_clrkey",
+            {pair_card.x + pad + 186.0, d2y, 92.0, 32.0},
+            "Clear key",
+            ButtonVisual::Secondary, p,
+            [this]() { controller_.post_set_phon_fast_pair_key({}); });
+        d2y += 44.0;
+
+        const int fp_tx_clamped = std::clamp<int>(pp.fast_pair_tx_power_dbm, -40, 4);
+        char fp_tx_buf[24];
+        std::snprintf(fp_tx_buf, sizeof(fp_tx_buf), "%+d dBm", fp_tx_clamped);
+        draw_slider(
+            cr,
+            "eco_fp_tx_power",
+            {pair_card.x + pad, d2y, pair_card.w - 2.0 * pad, 38.0},
+            "Fast Pair TX power",
+            fp_tx_buf,
+            static_cast<double>(fp_tx_clamped),
+            -40.0,
+            4.0,
+            p,
+            [this, pp](double val, bool commit) {
+                auto next = pp;
+                next.fast_pair_tx_power_dbm = static_cast<int8_t>(std::clamp(std::lround(val), -40L, 4L));
+                if (commit) controller_.post_set_phon_pairing_proto(next);
+                else controller_.stage_phon_pairing_proto(next);
+            });
+
+        if (fp_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, fp_prog);
+        }
+        cairo_restore(cr);
+        if (fp_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
+        }
     }
-    d2y += 42.0;
-
-    draw_toggle_row(
-        cr, "eco_fp_en",
-        {pair_card.x + pad - 8.0, d2y, pair_card.w - 2.0 * pad + 16.0, 44.0},
-        "Google Fast Pair (Developer)",
-        "Custom Model ID & write-only Anti-Spoofing key",
-        pp.fast_pair_enabled, p,
-        [this, pp]() {
-            auto next = pp;
-            next.fast_pair_enabled = !pp.fast_pair_enabled;
-            controller_.post_set_phon_pairing_proto(next);
-        });
-    d2y += 52.0;
-
-    // Model ID display + write-only key row
-    char mid_buf[16];
-    std::snprintf(mid_buf, sizeof(mid_buf), "%02X%02X%02X",
-                  pp.fast_pair_model_id[0], pp.fast_pair_model_id[1], pp.fast_pair_model_id[2]);
-    text_.draw(cr, std::string("Model ID: ") + mid_buf, pair_card.x + pad, d2y + 16.0,
-               {FontRole::MonoMedium, 12.5, true, 0.0}, p.text_primary);
-    text_.draw(cr, pp.fast_pair_key_loaded ? "Key: •••••••••••• (stored)" : "Key: Not loaded",
-               pair_card.x + pad + 148.0, d2y + 16.0,
-               {FontRole::SansRegular, 12.5, false, 0.0}, pp.fast_pair_key_loaded ? p.accent : p.text_secondary);
-    d2y += 30.0;
-
-    draw_button(
-        cr, "eco_fp_genkey",
-        {pair_card.x + pad, d2y, 176.0, 32.0},
-        pp.fast_pair_key_loaded ? "Rotate 32B key" : "Generate 32B key",
-        ButtonVisual::Secondary, p,
-        [this]() { controller_.post_generate_demo_fast_pair_key(); });
-    draw_button(
-        cr, "eco_fp_clrkey",
-        {pair_card.x + pad + 186.0, d2y, 92.0, 32.0},
-        "Clear key",
-        ButtonVisual::Secondary, p,
-        [this]() { controller_.post_set_phon_fast_pair_key({}); });
-    d2y += 44.0;
-
-    const int fp_tx_clamped = std::clamp<int>(pp.fast_pair_tx_power_dbm, -40, 4);
-    char fp_tx_buf[24];
-    std::snprintf(fp_tx_buf, sizeof(fp_tx_buf), "%+d dBm", fp_tx_clamped);
-    draw_slider(
-        cr,
-        "eco_fp_tx_power",
-        {pair_card.x + pad, d2y, pair_card.w - 2.0 * pad, 38.0},
-        "Fast Pair TX power",
-        fp_tx_buf,
-        static_cast<double>(fp_tx_clamped),
-        -40.0,
-        4.0,
-        p,
-        [this, pp](double val, bool commit) {
-            auto next = pp;
-            next.fast_pair_tx_power_dbm = static_cast<int8_t>(std::clamp(std::lround(val), -40L, 4L));
-            if (commit) controller_.post_set_phon_pairing_proto(next);
-            else controller_.stage_phon_pairing_proto(next);
-        });
 
     // D3 Card: Find-My Siren & Offline Beacons
-    const Rect fm_card{r.x + half_w + gap, eco_y2, half_w, row3_h};
+    const Rect fm_card{r.x + half_w + gap, eco_y2, half_w, fm_card_h};
     draw_card(cr, fm_card, p);
     const auto& fm = snap.find_my_state;
-    text_.draw(cr, "Find-My & offline beacons", fm_card.x + pad, fm_card.y + 32.0, {FontRole::SansMedium, 16.5, false, 0.0}, p.text_primary);
-    text_.draw(cr, "High-volume locator siren & periodic sleep wakeup", fm_card.x + pad, fm_card.y + 52.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
+    const std::string fm_pill = fm.siren_active
+        ? "Siren active"
+        : ((fm.apple_haystack_enabled || fm.google_fmdn_enabled) ? "Beacons on" : "Off");
+    draw_collapsible_header(
+        cr, "ctrl_find_my", {fm_card.x, fm_card.y, fm_card.w, hdr_h},
+        "Find-My & offline beacons", fm_pill, fm_prog, false, p);
 
-    double d3y = fm_card.y + 68.0;
-    const double fm_inner_w = fm_card.w - 2.0 * pad;
+    if (fm_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, fm_card.x + 1.0, fm_card.y + hdr_h, fm_card.w - 2.0, std::max(0.0, fm_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (fm_prog < 0.995) {
+            cairo_push_group(cr);
+        }
 
-    // Instant Siren button + Volume readout
-    draw_button(
-        cr, "eco_fm_siren",
-        {fm_card.x + pad, d3y, 152.0, 34.0},
-        fm.siren_active ? "Stop siren" : "Play siren",
-        fm.siren_active ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary,
-        p,
-        [this, fm]() { controller_.post_set_phon_find_my_siren(!fm.siren_active, fm.siren_volume_pct, 60); },
-        IconId::RingBell);
-    const std::string siren_status = fm.siren_active
-        ? ("Active · " + std::to_string(fm.siren_volume_pct) + "% vol")
-        : ("Volume " + std::to_string(fm.siren_volume_pct) + "%");
-    text_.draw(cr, siren_status, fm_card.x + pad + 164.0, d3y + 22.0,
-               {FontRole::SansMedium, 12.5, true, 0.0}, fm.siren_active ? p.accent : p.text_secondary);
-    d3y += 42.0;
+        double d3y = fm_card.y + hdr_h + 12.0;
+        const double fm_inner_w = fm_card.w - 2.0 * pad;
 
-    const uint8_t siren_vol_clamped = std::clamp<uint8_t>(fm.siren_volume_pct, 10u, 100u);
-    draw_slider(
-        cr,
-        "eco_fm_siren_vol",
-        {fm_card.x + pad, d3y, fm_inner_w, 38.0},
-        "Siren volume",
-        std::to_string(siren_vol_clamped) + "%",
-        static_cast<double>(siren_vol_clamped),
-        10.0,
-        100.0,
-        p,
-        [this, fm](double val, bool commit) {
-            const uint8_t next_vol = static_cast<uint8_t>(std::clamp(std::lround(val), 10L, 100L));
-            if (commit) {
-                controller_.post_set_phon_find_my_siren(fm.siren_active, next_vol, fm.siren_active ? 60 : 0);
-            } else {
-                controller_.stage_phon_find_my_siren_volume(next_vol);
-            }
-        });
-    d3y += 46.0;
-
-    // Offline network toggles (MaclessHaystack + Google FMDN) side-by-side
-    const double net_w = (fm_inner_w - 10.0) * 0.5;
-    auto make_beacon_cfg = [&fm]() {
-        phon::PhonFindMyBeaconConfig cfg{};
-        cfg.apple_haystack_enabled = fm.apple_haystack_enabled;
-        cfg.google_fmdn_enabled = fm.google_fmdn_enabled;
-        cfg.periodic_wake_enabled = fm.periodic_wake_enabled;
-        cfg.wake_interval_s = fm.wake_interval_s;
-        cfg.burst_duration_s = fm.burst_duration_s;
-        cfg.beacon_tx_power_dbm = fm.beacon_tx_power_dbm;
-        cfg.key_rotation_min = fm.key_rotation_min;
-        return cfg;
-    };
-
-    draw_button(
-        cr, "eco_fm_apple",
-        {fm_card.x + pad, d3y, net_w, 32.0},
-        fm.apple_haystack_enabled ? "MaclessHaystack · On" : "MaclessHaystack · Off",
-        fm.apple_haystack_enabled ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-        p,
-        [this, cfg = make_beacon_cfg()]() mutable {
-            cfg.apple_haystack_enabled = !cfg.apple_haystack_enabled;
-            controller_.post_set_phon_find_my_beacon_config(cfg);
-        });
-    draw_button(
-        cr, "eco_fm_google",
-        {fm_card.x + pad + net_w + 10.0, d3y, net_w, 32.0},
-        fm.google_fmdn_enabled ? "Google FMDN · On" : "Google FMDN · Off",
-        fm.google_fmdn_enabled ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
-        p,
-        [this, cfg = make_beacon_cfg()]() mutable {
-            cfg.google_fmdn_enabled = !cfg.google_fmdn_enabled;
-            controller_.post_set_phon_find_my_beacon_config(cfg);
-        });
-    d3y += 44.0;
-
-    // Periodic sleep wakeup toggle + interval pills
-    draw_toggle_row(
-        cr, "eco_fm_wake",
-        {fm_card.x + pad - 8.0, d3y, fm_inner_w + 16.0, 40.0},
-        "Periodic wakeup in sleep",
-        "Briefly advertise offline beacon during soft power-off",
-        fm.periodic_wake_enabled, p,
-        [this, cfg = make_beacon_cfg()]() mutable {
-            cfg.periodic_wake_enabled = !cfg.periodic_wake_enabled;
-            controller_.post_set_phon_find_my_beacon_config(cfg);
-        });
-    d3y += 48.0;
-
-    const uint16_t wake_secs[5] = {60, 300, 900, 1800, 3600};
-    const char* wake_lbls[5] = {"1m", "5m", "15m", "30m", "60m"};
-    const double ww = (fm_inner_w - 24.0) / 5.0;
-    for (int i = 0; i < 5; ++i) {
-        const uint16_t ws = wake_secs[i];
+        // Instant Siren button + Volume readout
         draw_button(
-            cr, "eco_fm_int_" + std::to_string(i),
-            {fm_card.x + pad + i * (ww + 6.0), d3y, ww, 28.0},
-            wake_lbls[i],
-            fm.wake_interval_s == ws ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            cr, "eco_fm_siren",
+            {fm_card.x + pad, d3y, 152.0, 34.0},
+            fm.siren_active ? "Stop siren" : "Play siren",
+            fm.siren_active ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary,
             p,
-            [this, cfg = make_beacon_cfg(), ws]() mutable {
-                cfg.wake_interval_s = ws;
+            [this, fm]() { controller_.post_set_phon_find_my_siren(!fm.siren_active, fm.siren_volume_pct, 60); },
+            IconId::RingBell);
+        const std::string siren_status = fm.siren_active
+            ? ("Active · " + std::to_string(fm.siren_volume_pct) + "% vol")
+            : ("Volume " + std::to_string(fm.siren_volume_pct) + "%");
+        text_.draw(cr, siren_status, fm_card.x + pad + 164.0, d3y + 22.0,
+                   {FontRole::SansMedium, 12.5, true, 0.0}, fm.siren_active ? p.accent : p.text_secondary);
+        d3y += 42.0;
+
+        const uint8_t siren_vol_clamped = std::clamp<uint8_t>(fm.siren_volume_pct, 10u, 100u);
+        draw_slider(
+            cr,
+            "eco_fm_siren_vol",
+            {fm_card.x + pad, d3y, fm_inner_w, 38.0},
+            "Siren volume",
+            std::to_string(siren_vol_clamped) + "%",
+            static_cast<double>(siren_vol_clamped),
+            10.0,
+            100.0,
+            p,
+            [this, fm](double val, bool commit) {
+                const uint8_t next_vol = static_cast<uint8_t>(std::clamp(std::lround(val), 10L, 100L));
+                if (commit) {
+                    controller_.post_set_phon_find_my_siren(fm.siren_active, next_vol, fm.siren_active ? 60 : 0);
+                } else {
+                    controller_.stage_phon_find_my_siren_volume(next_vol);
+                }
+            });
+        d3y += 46.0;
+
+        // Offline network toggles (MaclessHaystack + Google FMDN) side-by-side
+        const double net_w = (fm_inner_w - 10.0) * 0.5;
+        auto make_beacon_cfg = [&fm]() {
+            phon::PhonFindMyBeaconConfig cfg{};
+            cfg.apple_haystack_enabled = fm.apple_haystack_enabled;
+            cfg.google_fmdn_enabled = fm.google_fmdn_enabled;
+            cfg.periodic_wake_enabled = fm.periodic_wake_enabled;
+            cfg.wake_interval_s = fm.wake_interval_s;
+            cfg.burst_duration_s = fm.burst_duration_s;
+            cfg.beacon_tx_power_dbm = fm.beacon_tx_power_dbm;
+            cfg.key_rotation_min = fm.key_rotation_min;
+            return cfg;
+        };
+
+        draw_button(
+            cr, "eco_fm_apple",
+            {fm_card.x + pad, d3y, net_w, 32.0},
+            fm.apple_haystack_enabled ? "MaclessHaystack · On" : "MaclessHaystack · Off",
+            fm.apple_haystack_enabled ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            p,
+            [this, cfg = make_beacon_cfg()]() mutable {
+                cfg.apple_haystack_enabled = !cfg.apple_haystack_enabled;
                 controller_.post_set_phon_find_my_beacon_config(cfg);
             });
-    }
-    d3y += 38.0;
+        draw_button(
+            cr, "eco_fm_google",
+            {fm_card.x + pad + net_w + 10.0, d3y, net_w, 32.0},
+            fm.google_fmdn_enabled ? "Google FMDN · On" : "Google FMDN · Off",
+            fm.google_fmdn_enabled ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            p,
+            [this, cfg = make_beacon_cfg()]() mutable {
+                cfg.google_fmdn_enabled = !cfg.google_fmdn_enabled;
+                controller_.post_set_phon_find_my_beacon_config(cfg);
+            });
+        d3y += 44.0;
 
-    // Offline beacon key controls (write-only)
-    draw_button(
-        cr, "eco_fm_akey",
-        {fm_card.x + pad, d3y, net_w, 30.0},
-        fm.apple_key_loaded ? "Apple key loaded · Clear" : "Generate Apple key",
-        ButtonVisual::Secondary, p,
-        [this, loaded = fm.apple_key_loaded]() {
-            if (loaded) {
-                controller_.post_set_phon_find_my_beacon_key(phon::PhonFindMyNetwork::AppleHaystack, {});
-            } else {
-                controller_.post_generate_find_my_beacon_key(phon::PhonFindMyNetwork::AppleHaystack);
-            }
-        });
-    draw_button(
-        cr, "eco_fm_gkey",
-        {fm_card.x + pad + net_w + 10.0, d3y, net_w, 30.0},
-        fm.google_key_loaded ? "Google key loaded · Clear" : "Generate Google key",
-        ButtonVisual::Secondary, p,
-        [this, loaded = fm.google_key_loaded]() {
-            if (loaded) {
-                controller_.post_set_phon_find_my_beacon_key(phon::PhonFindMyNetwork::GoogleFmdn, {});
-            } else {
-                controller_.post_generate_find_my_beacon_key(phon::PhonFindMyNetwork::GoogleFmdn);
-            }
-        });
+        // Periodic sleep wakeup toggle + interval pills
+        draw_toggle_row(
+            cr, "eco_fm_wake",
+            {fm_card.x + pad - 8.0, d3y, fm_inner_w + 16.0, 40.0},
+            "Periodic wakeup in sleep",
+            "Briefly advertise offline beacon during soft power-off",
+            fm.periodic_wake_enabled, p,
+            [this, cfg = make_beacon_cfg()]() mutable {
+                cfg.periodic_wake_enabled = !cfg.periodic_wake_enabled;
+                controller_.post_set_phon_find_my_beacon_config(cfg);
+            });
+        d3y += 48.0;
+
+        const uint16_t wake_secs[5] = {60, 300, 900, 1800, 3600};
+        const char* wake_lbls[5] = {"1m", "5m", "15m", "30m", "60m"};
+        const double ww = (fm_inner_w - 24.0) / 5.0;
+        for (int i = 0; i < 5; ++i) {
+            const uint16_t ws = wake_secs[i];
+            draw_button(
+                cr, "eco_fm_int_" + std::to_string(i),
+                {fm_card.x + pad + i * (ww + 6.0), d3y, ww, 28.0},
+                wake_lbls[i],
+                fm.wake_interval_s == ws ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                p,
+                [this, cfg = make_beacon_cfg(), ws]() mutable {
+                    cfg.wake_interval_s = ws;
+                    controller_.post_set_phon_find_my_beacon_config(cfg);
+                });
+        }
+        d3y += 38.0;
+
+        // Offline beacon key controls (write-only)
+        draw_button(
+            cr, "eco_fm_akey",
+            {fm_card.x + pad, d3y, net_w, 30.0},
+            fm.apple_key_loaded ? "Apple key loaded · Clear" : "Generate Apple key",
+            ButtonVisual::Secondary, p,
+            [this, loaded = fm.apple_key_loaded]() {
+                if (loaded) {
+                    controller_.post_set_phon_find_my_beacon_key(phon::PhonFindMyNetwork::AppleHaystack, {});
+                } else {
+                    controller_.post_generate_find_my_beacon_key(phon::PhonFindMyNetwork::AppleHaystack);
+                }
+            });
+        draw_button(
+            cr, "eco_fm_gkey",
+            {fm_card.x + pad + net_w + 10.0, d3y, net_w, 30.0},
+            fm.google_key_loaded ? "Google key loaded · Clear" : "Generate Google key",
+            ButtonVisual::Secondary, p,
+            [this, loaded = fm.google_key_loaded]() {
+                if (loaded) {
+                    controller_.post_set_phon_find_my_beacon_key(phon::PhonFindMyNetwork::GoogleFmdn, {});
+                } else {
+                    controller_.post_generate_find_my_beacon_key(phon::PhonFindMyNetwork::GoogleFmdn);
+                }
+            });
+
+        if (fm_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, fm_prog);
+        }
+        cairo_restore(cr);
+        if (fm_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
+        }
+    }
 
     cairo_restore(cr);
 }
@@ -2452,6 +2907,7 @@ void DesktopStudioUi::render_devices_tab(
     draw_card(cr, list_card, p);
     text_.draw(cr, "Your devices", list_card.x + pad, list_card.y + 34.0, {FontRole::SansMedium, 17.0, false, 0.0}, p.text_primary);
 
+#if OPENHAYLOU_ENABLE_DEMO_MODELS
     draw_button(
         cr,
         "dev_phon_demo_btn",
@@ -2462,6 +2918,7 @@ void DesktopStudioUi::render_devices_tab(
             : ButtonVisual::Secondary,
         p,
         [this]() { controller_.post_connect_demo_phon(); });
+#endif
 
     draw_button(
         cr,
@@ -2479,7 +2936,12 @@ void DesktopStudioUi::render_devices_tab(
     if (!snap.paired_devices.empty()) {
         text_.draw(cr, "Paired over Bluetooth", list_card.x + pad, y + 12.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_muted);
         y += 22.0;
+#if OPENHAYLOU_ENABLE_DEMO_MODELS
         const size_t n_bt = std::min<size_t>(2, snap.paired_devices.size());
+#else
+        const size_t max_bt_rows = std::max<size_t>(1, static_cast<size_t>(std::max(50.0, list_card.y + list_card.h - y - 24.0) / 50.0));
+        const size_t n_bt = std::min(max_bt_rows, snap.paired_devices.size());
+#endif
         for (size_t i = 0; i < n_bt; ++i) {
             const Rect br{list_card.x + pad, y, list_card.w - 2.0 * pad, 44.0};
             const bool active = (!snap.using_simulator && snap.active_paired_index == i);
@@ -2507,7 +2969,24 @@ void DesktopStudioUi::render_devices_tab(
         }
         y += 8.0;
     }
+#if !OPENHAYLOU_ENABLE_DEMO_MODELS
+    else {
+        const Rect empty_r{list_card.x + pad, y + 8.0, list_card.w - 2.0 * pad, 92.0};
+        draw_rounded_rect(cr, empty_r, LayoutMetrics::kControlRadius);
+        set_source(cr, p.bg_page);
+        cairo_fill_preserve(cr);
+        set_source(cr, p.hairline);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        text_.draw(cr, "No paired Haylou headphones found", empty_r.x + 16.0, empty_r.y + 34.0,
+                   {FontRole::SansMedium, 14.0, false, 0.0}, p.text_primary);
+        text_.draw(cr, "Pair your headphones in system Bluetooth settings, then click Refresh",
+                   empty_r.x + 16.0, empty_r.y + 56.0,
+                   {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
+    }
+#endif
 
+#if OPENHAYLOU_ENABLE_DEMO_MODELS
     // Category filter pills for all official Haylou models
     text_.draw(cr, "Haylou device lineup", list_card.x + pad, y + 14.0, {FontRole::SansMedium, 13.5, false, 0.0}, p.text_secondary);
     y += 24.0;
@@ -2599,6 +3078,9 @@ void DesktopStudioUi::render_devices_tab(
                 }
             });
     }
+#else
+    (void)prof;
+#endif
 
     // Right Card: Audio & Connection Settings
     const Rect conn_card{r.x + half_w + gap, r.y, half_w, r.h};
@@ -3032,10 +3514,25 @@ void DesktopStudioUi::render_update_tab(
     const double half_w = (r.w - gap) * 0.5;
     const double pad = LayoutMetrics::kCardPadding;
 
-    const double card_h = std::min(r.h, 380.0);
+    const bool is_phon = (snap.firmware_flavor == phon::FirmwareFlavor::Phon);
+    const double hdr_h = 48.0;
+    const double rec_prog = is_phon ? collapsible_progress("upd_recovery", false) : 0.0;
+    const double rec_card_h = is_phon ? (hdr_h + rec_prog * 144.0) : 0.0;
+    const double settings_card_h = 128.0;
+    const double top_card_h = 376.0;
+    const double total_h = top_card_h + gap + (is_phon ? (rec_card_h + gap) : 0.0) + settings_card_h + 12.0;
 
-    // Left Card: Device Version & Factory Reset
-    const Rect info_card{r.x, r.y, half_w, card_h};
+    update_max_scroll_ = std::max(0.0, total_h - r.h);
+    update_scroll_y_ = std::clamp(update_scroll_y_, 0.0, update_max_scroll_);
+
+    cairo_save(cr);
+    cairo_rectangle(cr, r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0);
+    cairo_clip(cr);
+
+    double y = r.y - update_scroll_y_;
+
+    // Left Card: Device Version, Model & Factory Reset
+    const Rect info_card{r.x, y, half_w, top_card_h};
     draw_card(cr, info_card, p);
 
     const Rect art_box{info_card.x + pad, info_card.y + pad, 72.0, 72.0};
@@ -3045,30 +3542,94 @@ void DesktopStudioUi::render_update_tab(
     draw_device_illustration(cr, prof.form_factor, art_box.x + 36.0, art_box.y + 36.0, 54.0, p);
 
     const std::string dev_name = st.bluetooth_name.empty() ? prof.display_name : st.bluetooth_name;
-    text_.draw(cr, dev_name, art_box.x + 90.0, info_card.y + 52.0, {FontRole::SansMedium, 19.0, false, 0.0}, p.text_primary);
+    const std::string model_label = (is_phon && snap.phon_has_build_info && !snap.phon_build_info.model_name.empty())
+        ? snap.phon_build_info.model_name
+        : prof.display_name;
+    const std::string ver_label = st.firmware_version.empty() ? std::string("Unknown") : st.firmware_version;
+
+    const TextStyle title_ts{FontRole::SansMedium, 19.0, false, 0.0};
     text_.draw(
         cr,
-        "Version " + (st.firmware_version.empty() ? std::string("1.0") : st.firmware_version),
+        text_.ellipsize(dev_name, title_ts, info_card.w - pad - 108.0),
         art_box.x + 90.0,
-        info_card.y + 76.0,
-        {FontRole::SansRegular, 14.0, true, 0.0},
+        info_card.y + 48.0,
+        title_ts,
+        p.text_primary);
+    text_.draw(
+        cr,
+        model_label + " · " + ver_label,
+        art_box.x + 90.0,
+        info_card.y + 72.0,
+        {FontRole::SansRegular, 13.5, true, 0.0},
         p.text_secondary);
 
-    const Rect badge{info_card.x + pad, info_card.y + 116.0, 132.0, 30.0};
+    if (is_phon && snap.phon_has_build_info && !snap.phon_build_info.is_release && snap.phon_build_info.is_dirty) {
+        text_.draw(
+            cr,
+            "Development build (local modifications)",
+            art_box.x + 90.0,
+            info_card.y + 92.0,
+            {FontRole::SansRegular, 11.5, false, 0.0},
+            p.warning);
+    }
+
+    // Status & Active Bank badges
+    double bx = info_card.x + pad;
+    const double by = info_card.y + 114.0;
+    const bool has_fw_upd = snap.update_summary.fw_update.available;
+    const char* status_lbl = has_fw_upd ? "Update available" : "Up to date";
+    const double status_bw = text_.measure(status_lbl, {FontRole::SansMedium, 12.5, false, 0.0}).width + 32.0;
+    const Rect badge{bx, by, status_bw, 28.0};
     draw_rounded_rect(cr, badge, LayoutMetrics::kBadgeRadius);
     set_source(cr, p.bg_raised);
     cairo_fill(cr);
-    cairo_arc(cr, badge.x + 14.0, badge.y + 15.0, 3.5, 0.0, 2.0 * kPi);
-    set_source(cr, p.positive);
+    cairo_arc(cr, badge.x + 13.0, badge.y + 14.0, 3.5, 0.0, 2.0 * kPi);
+    set_source(cr, has_fw_upd ? p.accent : p.positive);
     cairo_fill(cr);
-    text_.draw_in_row(cr, "Up to date", badge.x + 24.0, badge.y, badge.h, {FontRole::SansMedium, 13.0, false, 0.0}, p.text_primary);
+    text_.draw_in_row(cr, status_lbl, badge.x + 22.0, badge.y, badge.h, {FontRole::SansMedium, 12.5, false, 0.0}, p.text_primary);
+    bx += status_bw + 8.0;
+
+    if (is_phon) {
+        const uint8_t active_bank = (snap.phon_has_build_info && (snap.phon_build_info.active_bank == 1u || snap.phon_build_info.active_bank == 2u))
+            ? snap.phon_build_info.active_bank
+            : std::clamp<uint8_t>(snap.phon_active_bank, 1u, 2u);
+        const std::string bank_lbl = "Bank " + std::to_string(active_bank);
+        const double bank_bw = text_.measure(bank_lbl, {FontRole::MonoMedium, 12.0, true, 0.0}).width + 18.0;
+        const Rect bank_badge{bx, by, bank_bw, 28.0};
+        draw_rounded_rect(cr, bank_badge, LayoutMetrics::kBadgeRadius);
+        set_source(cr, p.bg_raised);
+        cairo_fill(cr);
+        text_.draw_in_row(cr, bank_lbl, bank_badge.x + 9.0, bank_badge.y, bank_badge.h,
+                          {FontRole::MonoMedium, 12.0, true, 0.0}, p.text_secondary);
+        bx += bank_bw + 8.0;
+
+        if (snap.phon_has_build_info) {
+            auto draw_valid_badge = [&](const char* lbl, bool valid) {
+                const TextStyle bts{FontRole::SansRegular, 11.5, false, 0.0};
+                const double w = text_.measure(lbl, bts).width + 24.0;
+                if (bx + w > info_card.x + info_card.w - pad) return;
+                const Rect r_b{bx, by, w, 28.0};
+                draw_rounded_rect(cr, r_b, LayoutMetrics::kBadgeRadius);
+                set_source(cr, p.bg_raised);
+                cairo_fill(cr);
+                cairo_arc(cr, r_b.x + 10.0, r_b.y + 14.0, 2.8, 0.0, 2.0 * kPi);
+                set_source(cr, valid ? p.positive : p.text_muted);
+                cairo_fill(cr);
+                text_.draw_in_row(cr, lbl, r_b.x + 17.0, r_b.y, r_b.h, bts,
+                                  valid ? p.text_secondary : p.text_muted);
+                bx += w + 8.0;
+            };
+            draw_valid_badge("B1 valid", snap.phon_build_info.bank1_valid);
+            draw_valid_badge("B2 valid", snap.phon_build_info.bank2_valid);
+        }
+    }
 
     const char* tips[3] = {
         "Keep battery charged above 50%",
         "Keep headphones powered on and out of the case",
         "Stay close to your computer until restart finishes",
     };
-    double ty = info_card.y + 178.0;
+    double ty = info_card.y + 174.0;
     for (const char* tip : tips) {
         cairo_arc(cr, info_card.x + pad + 4.0, ty - 4.0, 2.2, 0.0, 2.0 * kPi);
         set_source(cr, p.text_muted);
@@ -3089,11 +3650,11 @@ void DesktopStudioUi::render_update_tab(
     }
 
     // Right Card: Local Firmware Package Installer (clean consumer presentation, zero hex dumps)
-    const Rect ota_card{r.x + half_w + gap, r.y, half_w, card_h};
+    const Rect ota_card{r.x + half_w + gap, y, half_w, top_card_h};
     draw_card(cr, ota_card, p);
     text_.draw(cr, "Install update from file", ota_card.x + pad, ota_card.y + 34.0, {FontRole::SansMedium, 17.0, false, 0.0}, p.text_primary);
 
-    if (caps.supports_jieli_ufw_ota || snap.firmware_flavor == phon::FirmwareFlavor::Phon) {
+    if (caps.supports_jieli_ufw_ota || is_phon) {
         const Rect pkg_box{ota_card.x + pad, ota_card.y + 56.0, ota_card.w - 2.0 * pad, 76.0};
         draw_rounded_rect(cr, pkg_box, 12.0);
         set_source(cr, p.bg_page);
@@ -3117,7 +3678,7 @@ void DesktopStudioUi::render_update_tab(
                 snap.ufw_valid ? p.positive : p.danger);
         } else {
             text_.draw(cr, "No update file selected", pkg_box.x + 16.0, pkg_box.y + 32.0, {FontRole::SansMedium, 14.0, false, 0.0}, p.text_primary);
-            text_.draw(cr, snap.firmware_flavor == phon::FirmwareFlavor::Phon
+            text_.draw(cr, is_phon
                 ? "Pass a signed .phonota package with --ufw to install locally"
                 : "Pass a firmware package with --ufw to install locally",
                 pkg_box.x + 16.0, pkg_box.y + 52.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_muted);
@@ -3161,7 +3722,7 @@ void DesktopStudioUi::render_update_tab(
             prog.phase == phon::OtaPhase::ReadingFileOffset ||
             prog.phase == phon::OtaPhase::InquiringCanUpdate;
         const bool is_phon_cancellable_transfer =
-            snap.firmware_flavor == phon::FirmwareFlavor::Phon &&
+            is_phon &&
             (prog.phase == phon::OtaPhase::EnteringUpdateMode ||
              prog.phase == phon::OtaPhase::TransferringBlocks);
         const bool is_cancellable_ota = is_pre_flash_connecting || is_phon_cancellable_transfer;
@@ -3210,6 +3771,581 @@ void DesktopStudioUi::render_update_tab(
             {FontRole::SansRegular, 13.5, false, 0.0},
             p.text_secondary);
     }
+
+    y += top_card_h + gap;
+
+    // Collapsible Phon Recovery & Diagnostics section
+    if (is_phon) {
+        const uint8_t active_bank = (snap.phon_has_build_info && (snap.phon_build_info.active_bank == 1u || snap.phon_build_info.active_bank == 2u))
+            ? snap.phon_build_info.active_bank
+            : std::clamp<uint8_t>(snap.phon_active_bank, 1u, 2u);
+        const uint8_t other_bank = (active_bank == 1u) ? 2u : 1u;
+
+        const Rect rec_card{r.x, y, r.w, rec_card_h};
+        draw_card(cr, rec_card, p);
+        draw_collapsible_header(
+            cr,
+            "upd_recovery",
+            {rec_card.x, rec_card.y, rec_card.w, hdr_h},
+            "Recovery & Diagnostics",
+            "Bank " + std::to_string(active_bank),
+            rec_prog,
+            false,
+            p);
+
+        if (rec_prog > 0.005) {
+            const size_t hit_mark = hit_regions_.size();
+            const size_t slider_mark = slider_zones_.size();
+            cairo_save(cr);
+            cairo_rectangle(cr, rec_card.x + 1.0, rec_card.y + hdr_h, rec_card.w - 2.0, std::max(0.0, rec_card.h - hdr_h - 1.0));
+            cairo_clip(cr);
+            if (rec_prog < 0.995) {
+                cairo_push_group(cr);
+            }
+
+            const double ry = rec_card.y + hdr_h + 14.0;
+            std::string bank_detail = "Active slot: Bank " + std::to_string(active_bank);
+            if (snap.phon_has_build_info) {
+                bank_detail += "  ·  Bank 1 " +
+                    std::string(snap.phon_build_info.bank1_valid ? "valid" : "empty") +
+                    " (seq " + std::to_string(snap.phon_build_info.bank1_seq) + ")  ·  Bank 2 " +
+                    std::string(snap.phon_build_info.bank2_valid ? "valid" : "empty") +
+                    " (seq " + std::to_string(snap.phon_build_info.bank2_seq) + ")";
+            }
+            text_.draw(cr, bank_detail, rec_card.x + pad, ry + 14.0,
+                       {FontRole::SansRegular, 13.0, true, 0.0}, p.text_secondary);
+            text_.draw(cr, "Switch firmware slots, reboot to USB Maskrom DFU, or inspect device crash and runtime logs",
+                       rec_card.x + pad, ry + 36.0,
+                       {FontRole::SansRegular, 12.5, false, 0.0}, p.text_muted);
+
+            const double btn_y = ry + 56.0;
+            const double btn_w = (rec_card.w - 2.0 * pad - 24.0) / 3.0;
+
+            draw_button(
+                cr,
+                "upd_switch_bank",
+                {rec_card.x + pad, btn_y, btn_w, 38.0},
+                "Switch to Bank " + std::to_string(other_bank),
+                ButtonVisual::Secondary,
+                p,
+                [this, other_bank]() {
+                    confirm_dialog_ = ConfirmDialogKind::SwitchBank;
+                    confirm_target_bank_ = other_bank;
+                },
+                IconId::Refresh);
+
+            draw_button(
+                cr,
+                "upd_reboot_dfu",
+                {rec_card.x + pad + btn_w + 12.0, btn_y, btn_w, 38.0},
+                "Reboot to USB DFU",
+                ButtonVisual::Secondary,
+                p,
+                [this]() {
+                    confirm_dialog_ = ConfirmDialogKind::RebootDfu;
+                });
+
+            draw_button(
+                cr,
+                "upd_device_logs",
+                {rec_card.x + pad + 2.0 * (btn_w + 12.0), btn_y, btn_w, 38.0},
+                "Device Logs",
+                ButtonVisual::PrimaryAccent,
+                p,
+                [this]() {
+                    logs_modal_open_ = true;
+                    logs_filter_ = LogFilterKind::All;
+                    logs_scroll_offset_ = 0;
+                    transient_copy_notice_.clear();
+                    controller_.post_fetch_device_logs();
+                },
+                IconId::Logs);
+
+            if (rec_prog < 0.995) {
+                cairo_pop_group_to_source(cr);
+                cairo_paint_with_alpha(cr, rec_prog);
+            }
+            cairo_restore(cr);
+            if (rec_prog < 0.5) {
+                hit_regions_.resize(hit_mark);
+                slider_zones_.resize(slider_mark);
+            }
+        }
+
+        y += rec_card_h + gap;
+    }
+
+    // Software Update Settings Card (GitHub Releases Auto-OTA)
+    const Rect cfg_card{r.x, y, r.w, settings_card_h};
+    draw_card(cr, cfg_card, p);
+    text_.draw(cr, "Software update checks", cfg_card.x + pad, cfg_card.y + 32.0,
+               {FontRole::SansMedium, 15.5, false, 0.0}, p.text_primary);
+    text_.draw(cr, "Checks GitHub Releases for OpenHaylou Studio and Phon firmware",
+               cfg_card.x + pad, cfg_card.y + 52.0,
+               {FontRole::SansRegular, 12.5, false, 0.0}, p.text_secondary);
+
+    draw_button(
+        cr,
+        "upd_check_now",
+        {cfg_card.x + cfg_card.w - pad - 132.0, cfg_card.y + 18.0, 132.0, 34.0},
+        snap.update_check_in_progress ? "Checking…" : "Check now",
+        ButtonVisual::Secondary,
+        p,
+        [this]() { controller_.post_check_for_updates(/*manual=*/true); },
+        IconId::Refresh);
+
+    const UpdateCheckInterval ivs[5] = {
+        UpdateCheckInterval::OnLaunch,
+        UpdateCheckInterval::Daily,
+        UpdateCheckInterval::Weekly,
+        UpdateCheckInterval::ManualOnly,
+        UpdateCheckInterval::Off,
+    };
+    const double iv_w = (cfg_card.w - 2.0 * pad - 32.0) / 5.0;
+    for (int i = 0; i < 5; ++i) {
+        const auto iv = ivs[i];
+        draw_button(
+            cr,
+            "upd_iv_" + std::to_string(i),
+            {cfg_card.x + pad + i * (iv_w + 8.0), cfg_card.y + 72.0, iv_w, 34.0},
+            update_interval_label(iv),
+            snap.update_check_interval == iv ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            p,
+            [this, iv]() { controller_.post_set_update_check_interval(iv); });
+    }
+
+    cairo_restore(cr);
+}
+
+void DesktopStudioUi::render_update_available_banner(
+    cairo_t* cr,
+    Rect r,
+    const UiSnapshot& snap,
+    const ThemePalette& p) {
+    draw_rounded_rect(cr, r, LayoutMetrics::kControlRadius);
+    set_source(cr, p.accent_subtle);
+    cairo_fill_preserve(cr);
+    set_source(cr, p.accent.with_alpha(0.55));
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    cairo_arc(cr, r.x + 16.0, r.y + r.h * 0.5, LayoutMetrics::kStatusDotRadius, 0.0, 2.0 * kPi);
+    set_source(cr, p.accent);
+    cairo_fill(cr);
+
+    const double dismiss_w = 80.0;
+    const double review_w = 128.0;
+    const Rect dismiss_rect{r.x + r.w - 12.0 - dismiss_w, r.y + (r.h - 28.0) * 0.5, dismiss_w, 28.0};
+    const Rect review_rect{dismiss_rect.x - 8.0 - review_w, r.y + (r.h - 28.0) * 0.5, review_w, 28.0};
+
+    std::string summary;
+    if (snap.update_summary.app_update.available && snap.update_summary.fw_update.available) {
+        summary = "Updates available: Studio " + snap.update_summary.app_update.tag_name +
+                  " & Firmware " + snap.update_summary.fw_update.tag_name;
+    } else if (snap.update_summary.fw_update.available) {
+        summary = "Firmware update available: " + snap.update_summary.fw_update.tag_name;
+    } else {
+        summary = "OpenHaylou Studio update available: " + snap.update_summary.app_update.tag_name;
+    }
+
+    const TextStyle msg_ts{FontRole::SansMedium, 13.0, false, 0.0};
+    const double max_msg_w = std::max(120.0, review_rect.x - (r.x + 30.0) - 12.0);
+    text_.draw_in_row(cr, text_.ellipsize(summary, msg_ts, max_msg_w), r.x + 30.0, r.y, r.h, msg_ts, p.text_primary);
+
+    draw_button(
+        cr,
+        "upd_banner_review",
+        review_rect,
+        "Review update",
+        ButtonVisual::PrimaryAccent,
+        p,
+        [this, &snap]() {
+            update_modal_open_ = true;
+            update_select_app_ = snap.update_summary.app_update.available;
+            update_select_fw_ = snap.update_summary.fw_update.available;
+        },
+        IconId::Download);
+
+    draw_button(
+        cr,
+        "upd_banner_dismiss",
+        dismiss_rect,
+        "Not now",
+        ButtonVisual::Secondary,
+        p,
+        [this]() { controller_.post_dismiss_update_banner(); });
+}
+
+void DesktopStudioUi::render_confirm_modal(
+    cairo_t* cr,
+    double logical_w,
+    double logical_h,
+    const UiSnapshot& snap,
+    const ThemePalette& p) {
+    (void)snap;
+    const double alpha = std::clamp(modal_transition_progress_, 0.15, 1.0);
+    cairo_rectangle(cr, 0.0, 0.0, logical_w, logical_h);
+    set_source(cr, Color::hex(0x000000, 0.52 * alpha));
+    cairo_fill(cr);
+
+    const double mw = 460.0;
+    const double mh = 200.0;
+    const Rect modal{(logical_w - mw) * 0.5, (logical_h - mh) * 0.5 + (1.0 - alpha) * 8.0, mw, mh};
+    draw_card(cr, modal, p);
+
+    const double pad = LayoutMetrics::kCardPadding;
+    const bool is_bank = (confirm_dialog_ == ConfirmDialogKind::SwitchBank);
+    const std::string title = is_bank
+        ? ("Switch to Bank " + std::to_string(confirm_target_bank_))
+        : "Reboot to USB DFU mode";
+    const std::string body = is_bank
+        ? "Headphones will reboot into the alternate firmware slot. Bluetooth may briefly reconnect."
+        : "Headphones will enter USB Maskrom DFU mode and disconnect Bluetooth until power-cycled.";
+
+    text_.draw(cr, title, modal.x + pad, modal.y + 36.0, {FontRole::SansMedium, 17.0, false, 0.0}, p.text_primary);
+    text_.draw(cr, text_.ellipsize(body, {FontRole::SansRegular, 13.0, false, 0.0}, mw - 2.0 * pad),
+               modal.x + pad, modal.y + 72.0, {FontRole::SansRegular, 13.0, false, 0.0}, p.text_secondary);
+
+    draw_button(
+        cr,
+        "confirm_modal_cancel",
+        {modal.x + modal.w - pad - 196.0, modal.y + modal.h - 56.0, 92.0, 36.0},
+        "Cancel",
+        ButtonVisual::Secondary,
+        p,
+        [this]() { confirm_dialog_ = ConfirmDialogKind::None; });
+
+    draw_button(
+        cr,
+        "confirm_modal_ok",
+        {modal.x + modal.w - pad - 96.0, modal.y + modal.h - 56.0, 96.0, 36.0},
+        "Confirm",
+        ButtonVisual::PrimaryAccent,
+        p,
+        [this, is_bank]() {
+            const uint8_t target = confirm_target_bank_;
+            confirm_dialog_ = ConfirmDialogKind::None;
+            if (is_bank) {
+                controller_.post_switch_phon_bank(target);
+            } else {
+                controller_.post_reboot_phon_dfu();
+            }
+        });
+}
+
+void DesktopStudioUi::render_device_logs_modal(
+    cairo_t* cr,
+    double logical_w,
+    double logical_h,
+    const UiSnapshot& snap,
+    const ThemePalette& p) {
+    const double alpha = std::clamp(modal_transition_progress_, 0.15, 1.0);
+    cairo_rectangle(cr, 0.0, 0.0, logical_w, logical_h);
+    set_source(cr, Color::hex(0x000000, 0.54 * alpha));
+    cairo_fill(cr);
+
+    const double mw = std::min(880.0, logical_w - 64.0);
+    const double mh = std::min(620.0, logical_h - 64.0);
+    const Rect modal{(logical_w - mw) * 0.5, (logical_h - mh) * 0.5 + (1.0 - alpha) * 8.0, mw, mh};
+    draw_card(cr, modal, p);
+
+    const double pad = LayoutMetrics::kCardPadding;
+    text_.draw(cr, "Device logs & crash history", modal.x + pad, modal.y + 34.0,
+               {FontRole::SansMedium, 17.5, false, 0.0}, p.text_primary);
+
+    draw_button(
+        cr,
+        "logs_modal_close",
+        {modal.x + modal.w - pad - 32.0, modal.y + 16.0, 32.0, 32.0},
+        "",
+        ButtonVisual::Secondary,
+        p,
+        [this]() { logs_modal_open_ = false; },
+        IconId::Close);
+
+    // Filter pills + Sort + Refresh + Copy + Export
+    double tx = modal.x + pad;
+    const double ty = modal.y + 54.0;
+    const struct { LogFilterKind f; const char* lbl; } filters[3] = {
+        {LogFilterKind::All,     "All"},
+        {LogFilterKind::Crashes, "Crashes"},
+        {LogFilterKind::Runtime, "Runtime"},
+    };
+    for (int i = 0; i < 3; ++i) {
+        const auto fk = filters[i].f;
+        draw_button(
+            cr,
+            "logs_filter_" + std::to_string(i),
+            {tx, ty, 78.0, 30.0},
+            filters[i].lbl,
+            logs_filter_ == fk ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            p,
+            [this, fk]() {
+                logs_filter_ = fk;
+                logs_scroll_offset_ = 0;
+            });
+        tx += 84.0;
+    }
+
+    draw_button(
+        cr,
+        "logs_sort_btn",
+        {tx + 8.0, ty, 120.0, 30.0},
+        logs_sort_newest_first_ ? "Newest first" : "Oldest first",
+        ButtonVisual::Secondary,
+        p,
+        [this]() {
+            logs_sort_newest_first_ = !logs_sort_newest_first_;
+            logs_scroll_offset_ = 0;
+        });
+
+    std::vector<const DeviceLogEntry*> filtered;
+    filtered.reserve(snap.device_logs.size());
+    for (const auto& entry : snap.device_logs) {
+        if (logs_filter_ == LogFilterKind::Crashes && entry.kind != DeviceLogKind::Crash) continue;
+        if (logs_filter_ == LogFilterKind::Runtime && entry.kind != DeviceLogKind::Runtime) continue;
+        filtered.push_back(&entry);
+    }
+    std::sort(filtered.begin(), filtered.end(), [newest = logs_sort_newest_first_](const DeviceLogEntry* a, const DeviceLogEntry* b) {
+        auto key = [](const DeviceLogEntry* e) {
+            return std::tuple<int64_t, uint32_t, uint32_t>(e->captured_epoch_ms, e->uptime_ms, e->sort_order);
+        };
+        return newest ? (key(a) > key(b)) : (key(a) < key(b));
+    });
+
+    double rx = modal.x + modal.w - pad;
+    draw_button(
+        cr, "logs_export_btn", {rx - 84.0, ty, 84.0, 30.0}, "Export", ButtonVisual::PrimaryAccent, p,
+        [this]() { controller_.post_export_device_logs(); });
+    rx -= 92.0;
+
+    draw_button(
+        cr, "logs_copy_btn", {rx - 84.0, ty, 84.0, 30.0}, "Copy", ButtonVisual::Secondary, p,
+        [this, filtered]() {
+            std::ostringstream oss;
+            for (const auto* e : filtered) {
+                oss << "[" << e->captured_at << "] "
+                    << (e->kind == DeviceLogKind::Crash ? "[CRASH] " : "[LOG] ")
+                    << e->full_text << "\n";
+            }
+            if (clipboard_cb_) {
+                clipboard_cb_(oss.str());
+            }
+            transient_copy_notice_ = filtered.empty() ? "Nothing to copy" : "Copied to clipboard";
+        });
+    rx -= 92.0;
+
+    draw_button(
+        cr, "logs_refresh_btn", {rx - 88.0, ty, 88.0, 30.0},
+        snap.device_logs_loading ? "Loading…" : "Refresh",
+        ButtonVisual::Secondary, p,
+        [this]() {
+            transient_copy_notice_.clear();
+            controller_.post_fetch_device_logs();
+        },
+        IconId::Refresh);
+
+    const double list_y = ty + 42.0;
+    const double detail_h = 132.0;
+    const double list_h = std::max(140.0, modal.y + modal.h - pad - detail_h - 12.0 - list_y);
+    const Rect list_box{modal.x + pad, list_y, modal.w - 2.0 * pad, list_h};
+    draw_rounded_rect(cr, list_box, 12.0);
+    set_source(cr, p.bg_page);
+    cairo_fill_preserve(cr);
+    set_source(cr, p.hairline);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    const DeviceLogEntry* selected_entry = nullptr;
+    if (filtered.empty()) {
+        const std::string empty_msg = snap.device_logs_loading
+            ? "Reading crash slots and runtime logs from headphones..."
+            : (!snap.device_logs_error.empty() ? snap.device_logs_error : "No log entries found");
+        text_.draw_in_row(cr, empty_msg, list_box.x + 16.0, list_box.y, list_box.h,
+                          {FontRole::SansRegular, 13.5, false, 0.0}, p.text_muted);
+    } else {
+        const double row_h = 36.0;
+        const size_t visible_rows = std::max<size_t>(1, static_cast<size_t>((list_box.h - 16.0) / row_h));
+        if (logs_scroll_offset_ >= filtered.size()) {
+            logs_scroll_offset_ = 0;
+        }
+        const size_t end_i = std::min(filtered.size(), logs_scroll_offset_ + visible_rows);
+        double ly = list_box.y + 8.0;
+        for (size_t i = logs_scroll_offset_; i < end_i; ++i) {
+            const auto* entry = filtered[i];
+            const bool is_sel = selected_log_id_.has_value()
+                ? (*selected_log_id_ == entry->id)
+                : (i == logs_scroll_offset_);
+            if (is_sel) {
+                selected_entry = entry;
+            }
+            const Rect rr{list_box.x + 8.0, ly, list_box.w - 16.0, row_h - 4.0};
+            const std::string hid = "log_row_" + std::to_string(i);
+            if (is_sel || is_hovered(hid)) {
+                draw_rounded_rect(cr, rr, 8.0);
+                set_source(cr, is_sel ? p.bg_raised : p.bg_hover.with_alpha(0.45));
+                cairo_fill(cr);
+            }
+            const bool is_crash = (entry->kind == DeviceLogKind::Crash);
+            const Rect tag_r{rr.x + 8.0, rr.y + 6.0, 56.0, 20.0};
+            draw_rounded_rect(cr, tag_r, 5.0);
+            set_source(cr, is_crash ? p.danger.with_alpha(0.18) : p.bg_raised);
+            cairo_fill(cr);
+            text_.draw_in_row(cr, is_crash ? "CRASH" : "LOG", tag_r.x + 8.0, tag_r.y, tag_r.h,
+                              {FontRole::MonoMedium, 10.5, true, 0.0}, is_crash ? p.danger : p.text_muted);
+
+            text_.draw_in_row(cr, entry->captured_at, tag_r.x + tag_r.w + 10.0, rr.y, rr.h,
+                              {FontRole::MonoRegular, 11.5, true, 0.0}, p.text_muted);
+
+            const double msg_x = tag_r.x + tag_r.w + 158.0;
+            const double max_w = std::max(80.0, rr.x + rr.w - 10.0 - msg_x);
+            const TextStyle sum_ts{FontRole::SansRegular, 12.5, false, 0.0};
+            text_.draw_in_row(cr, text_.ellipsize(entry->summary, sum_ts, max_w),
+                              msg_x, rr.y, rr.h, sum_ts, p.text_primary);
+
+            register_hit(hid, rr, [this, eid = entry->id]() { selected_log_id_ = eid; });
+            ly += row_h;
+        }
+        if (!selected_entry && !filtered.empty()) {
+            selected_entry = filtered.front();
+        }
+    }
+
+    // Detail box at bottom
+    const Rect detail_box{modal.x + pad, list_box.y + list_box.h + 10.0, modal.w - 2.0 * pad, detail_h};
+    draw_rounded_rect(cr, detail_box, 12.0);
+    set_source(cr, p.bg_page);
+    cairo_fill_preserve(cr);
+    set_source(cr, p.hairline);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    if (selected_entry) {
+        std::istringstream iss(selected_entry->full_text);
+        std::string line;
+        double dy = detail_box.y + 22.0;
+        int lines_drawn = 0;
+        const TextStyle dts{FontRole::MonoRegular, 11.5, true, 0.0};
+        while (lines_drawn < 6 && std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            text_.draw(cr, text_.ellipsize(line, dts, detail_box.w - 24.0),
+                       detail_box.x + 12.0, dy, dts, p.text_secondary);
+            dy += 18.0;
+            ++lines_drawn;
+        }
+    } else if (!transient_copy_notice_.empty()) {
+        text_.draw(cr, transient_copy_notice_, detail_box.x + 12.0, detail_box.y + 24.0,
+                   {FontRole::SansRegular, 12.5, false, 0.0}, p.positive);
+    }
+    if (!transient_copy_notice_.empty()) {
+        text_.draw_right_in_row(cr, transient_copy_notice_, detail_box.x + detail_box.w - 12.0,
+                                detail_box.y + detail_box.h - 26.0, 20.0,
+                                {FontRole::SansMedium, 12.0, false, 0.0}, p.positive);
+    }
+}
+
+void DesktopStudioUi::render_update_modal(
+    cairo_t* cr,
+    double logical_w,
+    double logical_h,
+    const UiSnapshot& snap,
+    const ThemePalette& p) {
+    const double alpha = std::clamp(modal_transition_progress_, 0.15, 1.0);
+    cairo_rectangle(cr, 0.0, 0.0, logical_w, logical_h);
+    set_source(cr, Color::hex(0x000000, 0.54 * alpha));
+    cairo_fill(cr);
+
+    const double mw = std::min(620.0, logical_w - 64.0);
+    const double mh = std::min(480.0, logical_h - 64.0);
+    const Rect modal{(logical_w - mw) * 0.5, (logical_h - mh) * 0.5 + (1.0 - alpha) * 8.0, mw, mh};
+    draw_card(cr, modal, p);
+
+    const double pad = LayoutMetrics::kCardPadding;
+    text_.draw(cr, "Software & firmware updates", modal.x + pad, modal.y + 34.0,
+               {FontRole::SansMedium, 17.5, false, 0.0}, p.text_primary);
+    draw_button(
+        cr, "upd_modal_close", {modal.x + modal.w - pad - 32.0, modal.y + 16.0, 32.0, 32.0},
+        "", ButtonVisual::Secondary, p, [this]() { update_modal_open_ = false; }, IconId::Close);
+
+    double cy = modal.y + 62.0;
+    const auto& app_u = snap.update_summary.app_update;
+    const auto& fw_u = snap.update_summary.fw_update;
+
+    auto draw_release_card = [&](std::string id, const char* kind_label, const AvailableReleaseUpdate& u, bool& selected) {
+        const Rect box{modal.x + pad, cy, modal.w - 2.0 * pad, 146.0};
+        draw_rounded_rect(cr, box, 12.0);
+        set_source(cr, p.bg_page);
+        cairo_fill_preserve(cr);
+        set_source(cr, selected ? p.accent : p.hairline);
+        cairo_set_line_width(cr, selected ? 1.4 : 1.0);
+        cairo_stroke(cr);
+
+        draw_toggle_row(
+            cr, id, {box.x + 8.0, box.y + 4.0, box.w - 16.0, 40.0},
+            std::string(kind_label) + " — " + u.tag_name,
+            u.sha256sums_url.empty() ? u.title : (u.asset_name + " (SHA-256 verified)"),
+            selected, p,
+            [&selected]() { selected = !selected; });
+
+        std::istringstream iss(u.changelog);
+        std::string line;
+        double ly = box.y + 62.0;
+        int nlines = 0;
+        const TextStyle cts{FontRole::SansRegular, 12.0, false, 0.0};
+        while (nlines < 4 && std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            text_.draw(cr, text_.ellipsize(line, cts, box.w - 28.0), box.x + 14.0, ly, cts, p.text_secondary);
+            ly += 19.0;
+            ++nlines;
+        }
+        cy += 158.0;
+    };
+
+    if (app_u.available) {
+        draw_release_card("upd_sel_app", "Update App", app_u, update_select_app_);
+    }
+    if (fw_u.available) {
+        draw_release_card("upd_sel_fw", "Update Firmware", fw_u, update_select_fw_);
+    }
+
+    const double btn_y = modal.y + modal.h - 56.0;
+    draw_button(
+        cr, "upd_modal_skip", {modal.x + pad, btn_y, 128.0, 36.0},
+        "Skip this version", ButtonVisual::Secondary, p,
+        [this, app_tag = app_u.tag_name, fw_tag = fw_u.tag_name]() {
+            update_modal_open_ = false;
+            controller_.post_skip_update_tags(app_tag, fw_tag);
+        });
+
+    draw_button(
+        cr, "upd_modal_later", {modal.x + modal.w - pad - 246.0, btn_y, 96.0, 36.0},
+        "Not now", ButtonVisual::Secondary, p,
+        [this]() {
+            update_modal_open_ = false;
+            controller_.post_dismiss_update_banner();
+        });
+
+    const bool can_install = (app_u.available && update_select_app_) || (fw_u.available && update_select_fw_);
+    draw_button(
+        cr, "upd_modal_install", {modal.x + modal.w - pad - 142.0, btn_y, 142.0, 36.0},
+        "Install selected",
+        can_install ? ButtonVisual::PrimaryAccent : ButtonVisual::Secondary,
+        p,
+        [this, can_install, app_u, fw_u]() {
+            if (!can_install) return;
+            update_modal_open_ = false;
+            if (app_u.available && update_select_app_ && open_url_cb_ && !app_u.html_url.empty()) {
+                open_url_cb_(app_u.html_url);
+            }
+            if (fw_u.available && update_select_fw_) {
+                controller_.post_install_github_firmware_update(
+                    fw_u.asset_download_url, fw_u.sha256sums_url, fw_u.asset_name);
+                switch_tab_animated(NavTab::Update);
+            }
+        },
+        IconId::Download);
 }
 
 bool DesktopStudioUi::update_eq_drag(double lx, double ly) {
@@ -3407,6 +4543,27 @@ bool DesktopStudioUi::on_mouse_wheel(double dy) {
     if (std::abs(dy) < 0.01) {
         return false;
     }
+    if (logs_modal_open_) {
+        const auto snap = controller_.snapshot();
+        if (dy < 0.0) {
+            if (logs_scroll_offset_ + 1 < snap->device_logs.size()) {
+                ++logs_scroll_offset_;
+                return true;
+            }
+        } else if (logs_scroll_offset_ > 0) {
+            --logs_scroll_offset_;
+            return true;
+        }
+        return false;
+    }
+    if (active_tab_ == NavTab::Update && update_max_scroll_ > 0.0) {
+        const double next = std::clamp(update_scroll_y_ - dy * 32.0, 0.0, update_max_scroll_);
+        if (std::abs(next - update_scroll_y_) > 0.5) {
+            update_scroll_y_ = next;
+            return true;
+        }
+        return false;
+    }
     if (active_tab_ == NavTab::Studio) {
         // Scroll over the PEQ canvas adjusts Q on the selected band (FabFilter workflow)
         if (pro_peq_zone_.interactive && pro_peq_zone_.plot_rect.contains(mouse_x_, mouse_y_)) {
@@ -3559,6 +4716,20 @@ void DesktopStudioUi::cancel_device_rename() {
 }
 
 bool DesktopStudioUi::on_key_special(bool is_backspace, bool is_return, bool is_escape, bool is_deselect_nav) {
+    if (is_escape && has_open_modal()) {
+        if (confirm_dialog_ != ConfirmDialogKind::None) {
+            confirm_dialog_ = ConfirmDialogKind::None;
+            return true;
+        }
+        if (logs_modal_open_) {
+            logs_modal_open_ = false;
+            return true;
+        }
+        if (update_modal_open_) {
+            update_modal_open_ = false;
+            return true;
+        }
+    }
     if (editing_eq_preset_name_) {
         if (is_backspace) {
             pop_last_utf8_codepoint(draft_eq_preset_name_);

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -179,6 +180,80 @@ dsp::PeripheralsConfigState map_peripheral_to_ui(const phon::PhonPeripheralConfi
     ui_p.imu_head_shake_stc_gate = (pc.imu_flags & phon::PhonImuFlags::HeadShakeSpeakGate) != 0;
     ui_p.auto_off_minutes = pc.auto_off_minutes;
     return ui_p;
+}
+
+std::string format_phon_firmware_version(
+    const phon::PhonSessionSnapshot* ps,
+    const phon::PhonDeviceState& ds) {
+    if (ps && ps->has_build_info) {
+        const auto& bi = ps->build_info;
+        if (bi.is_release) {
+            if (!bi.version_string.empty()) {
+                if (bi.version_string.front() == 'v' || bi.version_string.front() == 'V') {
+                    return bi.version_string;
+                }
+                return "v" + bi.version_string;
+            }
+            return "v" + std::to_string(bi.major) + "." + std::to_string(bi.minor) + "." + std::to_string(bi.patch);
+        }
+        if (!bi.version_string.empty()) {
+            return bi.version_string;
+        }
+        return std::to_string(bi.major) + "." + std::to_string(bi.minor) + "." + std::to_string(bi.patch);
+    }
+    return std::to_string(ds.firmware_version[0]) + "." +
+           std::to_string(ds.firmware_version[1]) + "." +
+           std::to_string(ds.firmware_version[2]);
+}
+
+std::string format_epoch_ms_timestamp(int64_t epoch_ms) {
+    const std::time_t secs = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm tm_buf{};
+#if defined(_WIN32)
+    localtime_s(&tm_buf, &secs);
+#else
+    localtime_r(&secs, &tm_buf);
+#endif
+    char buf[32];
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf) == 0) {
+        return "0000-00-00 00:00:00";
+    }
+    return std::string(buf);
+}
+
+uint32_t parse_uptime_prefix_ms(std::string_view line) noexcept {
+    // Parse "[HH:MM:SS.mmm]" prefix if present in Phon device runtime logs
+    if (line.size() < 14 || line[0] != '[') {
+        return 0;
+    }
+    const size_t close = line.find(']');
+    if (close == std::string_view::npos || close < 9) {
+        return 0;
+    }
+    const std::string_view ts = line.substr(1, close - 1);
+    unsigned hh = 0, mm = 0, ss = 0, ms = 0;
+    std::string tmp(ts);
+    if (std::sscanf(tmp.c_str(), "%u:%u:%u.%u", &hh, &mm, &ss, &ms) >= 3) {
+        return static_cast<uint32_t>(((hh * 3600u + mm * 60u + ss) * 1000u) + ms);
+    }
+    return 0;
+}
+
+std::string trim_copy(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    return std::string(sv);
+}
+
+std::string format_uptime_short(uint32_t ms) {
+    char buf[32];
+    const uint32_t total_s = ms / 1000u;
+    const uint32_t rem_ms = ms % 1000u;
+    const uint32_t h = total_s / 3600u;
+    const uint32_t m = (total_s / 60u) % 60u;
+    const uint32_t s = total_s % 60u;
+    std::snprintf(buf, sizeof(buf), "%02u:%02u:%02u.%03u", h, m, s, rem_ms);
+    return std::string(buf);
 }
 
 } // namespace
@@ -516,20 +591,51 @@ CoreController::CoreController(bool enable_bt_discovery)
         cached_fonts_ = bridge_->system_font_candidates();
     }
 
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        settings_ = load_desktop_settings_from_disk();
+    }
+
     auto initial = std::make_shared<UiSnapshot>();
     initial->catalog_profiles = build_visible_catalog();
     initial->saved_custom_eq_presets = load_custom_eq_presets_from_disk();
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        initial->update_check_interval = settings_.update_check_interval;
+        initial->last_update_check_epoch_s = settings_.last_update_check_epoch_s;
+        initial->skipped_app_tag = settings_.skipped_app_tag;
+        initial->skipped_fw_tag = settings_.skipped_fw_tag;
+    }
+#if OPENHAYLOU_ENABLE_DEMO_MODELS
+    if (const auto* s40 = phon::DeviceRegistry::find_by_model(phon::ModelId::S40)) {
+        initial->device_profile = *s40;
+        if (s40->capabilities.supports_touch_gestures) {
+            ensure_default_gestures(initial->device_state);
+        }
+    }
+#else
+    worker_using_sim_ = false;
+    initial->using_simulator = false;
+    initial->sync_status = dsp::ConnectionSyncStatus::Disconnected;
+    initial->device_state.connection = phon::ConnectionState::Disconnected;
+    initial->device_state.bluetooth_name.clear();
+    initial->device_state.firmware_version.clear();
+    initial->status_message = "Ready";
     if (const auto* s40 = phon::DeviceRegistry::find_by_model(phon::ModelId::S40)) {
         initial->device_profile = *s40;
     }
-    ensure_default_gestures(initial->device_state);
+#endif
     current_snapshot_ = std::move(initial);
 
     // Wire asynchronous unsolicited device state updates (`0x0E` earcup button presses, etc.)
     // strictly through leaf `snapshot_mutex_` with ZERO calls back into `OpenHaylouClient` or `cmd_mutex_`.
     client_.set_state_changed_callback([this](const phon::DeviceState& live_state) {
         phon::DeviceState adjusted = live_state;
-        ensure_default_gestures(adjusted);
+        if (client_.profile().capabilities.supports_touch_gestures) {
+            ensure_default_gestures(adjusted);
+        } else {
+            adjusted.gestures.clear();
+        }
         mutate_snapshot([this, &adjusted](UiSnapshot& snap) {
             const auto prev_gestures = snap.device_state.gestures;
             const auto prev_custom_eq = snap.device_state.custom_eq;
@@ -548,8 +654,12 @@ CoreController::CoreController(bool enable_bt_discovery)
             } else if (snap.firmware_flavor == phon::FirmwareFlavor::OpenHaylou && incoming_eq_all_zero) {
                 snap.device_state.custom_eq = prev_custom_eq;
             }
-            if (snap.device_state.gestures.empty()) {
-                snap.device_state.gestures = prev_gestures;
+            if (snap.device_profile.capabilities.supports_touch_gestures) {
+                if (snap.device_state.gestures.empty()) {
+                    snap.device_state.gestures = prev_gestures;
+                }
+            } else {
+                snap.device_state.gestures.clear();
             }
         });
     });
@@ -823,7 +933,11 @@ void CoreController::worker_sync_from_client(std::string status_msg, bool is_err
     auto st = client_.state();
     auto prof = client_.profile();
     auto catalog = build_visible_catalog();
-    ensure_default_gestures(st);
+    if (prof.capabilities.supports_touch_gestures) {
+        ensure_default_gestures(st);
+    } else {
+        st.gestures.clear();
+    }
     const bool st_eq_all_zero = std::all_of(
         st.custom_eq.bands.begin(),
         st.custom_eq.bands.end(),
@@ -835,8 +949,12 @@ void CoreController::worker_sync_from_client(std::string status_msg, bool is_err
     mutate_snapshot([&](UiSnapshot& snap) {
         const auto prev_gestures = snap.device_state.gestures;
         snap.device_state = std::move(st);
-        if (snap.device_state.gestures.empty()) {
-            snap.device_state.gestures = prev_gestures;
+        if (prof.capabilities.supports_touch_gestures) {
+            if (snap.device_state.gestures.empty()) {
+                snap.device_state.gestures = prev_gestures;
+            }
+        } else {
+            snap.device_state.gestures.clear();
         }
         snap.device_profile = std::move(prof);
         snap.catalog_profiles = std::move(catalog);
@@ -848,6 +966,8 @@ void CoreController::worker_sync_from_client(std::string status_msg, bool is_err
         }
         snap.phon_capabilities.reset();
         snap.phon_caps_synthesized_fallback = false;
+        snap.phon_has_build_info = false;
+        snap.phon_build_info = phon::PhonBuildInfo{};
         snap.phon_smart_anc_config = phon::PhonSmartAncConfig{};
         snap.phon_smart_anc_telemetry = phon::PhonSmartAncTelemetry{};
         snap.phon_fit_calib_result = phon::PhonFitCalibResult{};
@@ -860,6 +980,9 @@ void CoreController::worker_sync_from_client(std::string status_msg, bool is_err
         snap.auracast_sources.clear();
         snap.auracast_scanning = false;
         snap.crash_dump = dsp::CrashDumpNotice{};
+        snap.device_logs.clear();
+        snap.device_logs_loading = false;
+        snap.device_logs_error.clear();
         snap.sync_status = (snap.device_state.connection == phon::ConnectionState::Connected)
             ? (worker_using_sim_ ? dsp::ConnectionSyncStatus::Demo : dsp::ConnectionSyncStatus::Connected)
             : dsp::ConnectionSyncStatus::Disconnected;
@@ -931,10 +1054,7 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.device_state.connection = (phon_client_ && phon_client_->is_connected())
             ? phon::ConnectionState::Connected
             : phon::ConnectionState::Disconnected;
-        std::string resolved_name = prof.display_name + " (Phon)";
-        snap.device_state.firmware_version = worker_phon_caps_
-            ? ("Phon r" + std::to_string(worker_phon_caps_->hw_rev))
-            : "Phon";
+        std::string resolved_name = prof.display_name;
         snap.device_state.battery.single_percent = worker_phon_state_.battery_percent;
         snap.device_state.battery.left_charging = (worker_phon_state_.charging_flags & 0x01u) != 0u;
         snap.device_state.anc_mode = phon_anc_to_openhaylou(worker_phon_state_.anc_mode);
@@ -942,6 +1062,9 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
             std::clamp<uint8_t>(static_cast<uint8_t>(worker_phon_state_.anc_depth), 1, 3));
         snap.device_state.wind_noise_reduction = worker_phon_state_.wind_noise_cancel;
         snap.device_state.ldac_enabled = (worker_phon_state_.audio_mode == phon::PhonAudioMode::ClassicLdac);
+        snap.phon_has_build_info = false;
+        snap.phon_build_info = phon::PhonBuildInfo{};
+        snap.phon_active_bank = worker_phon_state_.active_bank;
         if (phon_client_) {
             const auto phon_snap = phon_client_->snapshot();
             if (phon_snap.has_peripheral_config) {
@@ -950,12 +1073,20 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
             if (phon_snap.has_device_name && !phon_snap.device_name.empty()) {
                 resolved_name = phon_snap.device_name;
             }
+            if (phon_snap.has_build_info) {
+                snap.phon_has_build_info = true;
+                snap.phon_build_info = phon_snap.build_info;
+                if (phon_snap.build_info.active_bank == 1u || phon_snap.build_info.active_bank == 2u) {
+                    snap.phon_active_bank = phon_snap.build_info.active_bank;
+                }
+            }
+            snap.device_state.firmware_version = format_phon_firmware_version(&phon_snap, worker_phon_state_);
+        } else {
+            snap.device_state.firmware_version = format_phon_firmware_version(nullptr, worker_phon_state_);
         }
         snap.device_state.bluetooth_name = std::move(resolved_name);
         snap.device_state.wear_detection_enabled = snap.peripherals.imu_wear_enabled;
-        if (snap.device_state.gestures.empty()) {
-            ensure_default_gestures(snap.device_state);
-        }
+        snap.device_state.gestures.clear();
 
         snap.device_profile = std::move(prof);
         snap.catalog_profiles = std::move(catalog);
@@ -970,7 +1101,6 @@ void CoreController::worker_sync_from_phon(std::string status_msg, bool is_err) 
         snap.phon_audio_mode = static_cast<uint8_t>(worker_phon_state_.audio_mode);
         snap.phon_cue_config = worker_phon_cues_;
         snap.phon_factory_comp_enabled = worker_phon_factory_comp_;
-        snap.phon_active_bank = worker_phon_state_.active_bank;
         snap.phon_battery_mv = worker_phon_state_.battery_mv;
         snap.phon_codec = worker_phon_state_.codec;
         snap.phon_sample_rate_hz = worker_phon_state_.sample_rate_hz;
@@ -1332,9 +1462,10 @@ void CoreController::worker_handle_ble_devices_updated(std::vector<platform::Pai
                    d.is_haylou_candidate;
         });
 
+    const bool no_active_hw_session = worker_using_sim_ || (!phon_client_ && !client_.is_connected());
     if (phon_idx.has_value() &&
         !user_explicit_disconnect_ &&
-        worker_using_sim_ &&
+        no_active_hw_session &&
         !has_connected_stock_haylou) {
         const auto& dev = merged[*phon_idx];
         if (auto_connecting_phon_token_ != dev.device_token) {
@@ -1647,22 +1778,42 @@ void CoreController::worker_inspect_ufw(std::string_view file_path, bool quiet_i
         });
         return;
     }
-    worker_ufw_bytes_.resize(static_cast<size_t>(sz));
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
     ifs.seekg(0, std::ios::beg);
-    if (!ifs.read(reinterpret_cast<char*>(worker_ufw_bytes_.data()), sz)) {
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
         worker_ufw_bytes_.clear();
         worker_ufw_valid_for_stock_ = false;
         worker_ufw_valid_for_phon_ = false;
         return;
     }
+    worker_inspect_firmware_bytes(std::move(bytes), p.filename().string(), quiet_if_missing);
+}
 
-    const std::string fname = p.filename().string();
+void CoreController::worker_inspect_firmware_bytes(
+    std::vector<uint8_t> bytes,
+    std::string filename,
+    bool quiet_if_missing) {
+    if (bytes.empty()) {
+        worker_ufw_bytes_.clear();
+        worker_ufw_valid_for_stock_ = false;
+        worker_ufw_valid_for_phon_ = false;
+        mutate_snapshot([](UiSnapshot& s) {
+            s.ufw_loaded = false;
+            s.ufw_valid = false;
+            s.status_message = "Selected firmware file is empty";
+            s.status_is_error = true;
+        });
+        return;
+    }
+
+    worker_ufw_bytes_ = std::move(bytes);
+    const std::string fname = std::move(filename);
     std::string lower_fname = fname;
     std::transform(lower_fname.begin(), lower_fname.end(), lower_fname.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    const bool has_phonota_ext = (lower_fname.size() >= 7 &&
-                                 lower_fname.compare(lower_fname.size() - 7, 7, ".phonota") == 0);
+    const bool has_phonota_ext = (lower_fname.size() >= 8 &&
+                                  lower_fname.compare(lower_fname.size() - 8, 8, ".phonota") == 0);
     const bool has_ufw_ext = (lower_fname.size() >= 4 &&
                               lower_fname.compare(lower_fname.size() - 4, 4, ".ufw") == 0);
     const bool has_phonota_magic = (worker_ufw_bytes_.size() >= 8 &&
@@ -1706,7 +1857,7 @@ void CoreController::worker_inspect_ufw(std::string_view file_path, bool quiet_i
     });
 }
 
-void CoreController::start(phon::ModelId initial_demo_model) {
+void CoreController::start(std::optional<phon::ModelId> initial_demo_model) {
     if (bridge_) {
         bridge_->set_on_ble_devices_updated([this](std::vector<platform::PairedBtDevice> devs) {
             enqueue_task([this, d = std::move(devs)]() mutable {
@@ -1738,9 +1889,9 @@ void CoreController::start(phon::ModelId initial_demo_model) {
             }
         }
 
-        worker_connect_demo(initial_demo_model);
+        if (initial_demo_model.has_value()) {
+            worker_connect_demo(*initial_demo_model);
 
-        {
             dsp::PeqStudioState cached_studio;
             if (worker_load_pro_peq_cache("last_device", cached_studio)) {
                 mutate_snapshot([&cached_studio](UiSnapshot& s) {
@@ -1748,6 +1899,15 @@ void CoreController::start(phon::ModelId initial_demo_model) {
                     s.phon_factory_comp_enabled = cached_studio.is_layer_enabled(dsp::PeqLayerKind::Base);
                 });
             }
+        } else {
+            worker_using_sim_ = false;
+            mutate_snapshot([](UiSnapshot& s) {
+                s.using_simulator = false;
+                s.device_state.connection = phon::ConnectionState::Disconnected;
+                s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
+                s.status_message = "Ready";
+                s.status_is_error = false;
+            });
         }
 
         if (bridge_) {
@@ -1755,6 +1915,10 @@ void CoreController::start(phon::ModelId initial_demo_model) {
             if (!devs.empty()) {
                 worker_handle_ble_devices_updated(std::move(devs));
             }
+        }
+
+        if (auto_update_checks_enabled_.load(std::memory_order_acquire)) {
+            worker_run_github_update_check(/*manual=*/false);
         }
     });
 }
@@ -1807,6 +1971,13 @@ void CoreController::post_disconnect() {
             s.device_state.connection = phon::ConnectionState::Disconnected;
             s.firmware_flavor = phon::FirmwareFlavor::OpenHaylou;
             s.phon_capabilities.reset();
+            s.phon_has_build_info = false;
+            s.phon_build_info = phon::PhonBuildInfo{};
+            s.device_logs.clear();
+            s.device_logs_loading = false;
+            s.device_logs_error.clear();
+            s.last_logs_exported_path.clear();
+            s.crash_dump = dsp::CrashDumpNotice{};
             s.status_message = "Disconnected";
             s.status_is_error = false;
         });
@@ -2640,13 +2811,28 @@ void CoreController::post_cycle_touch_gesture(bool right_side, phon::TouchGestur
         if (res.ok()) {
             worker_sync_from_client("Touch control updated");
             mutate_snapshot([&gestures](UiSnapshot& s) {
-                if (s.device_state.gestures.empty()) {
+                if (s.device_profile.capabilities.supports_touch_gestures &&
+                    s.device_state.gestures.empty()) {
                     s.device_state.gestures = gestures;
                 }
             });
         } else {
             worker_sync_from_client("Could not update touch control", true);
         }
+    });
+}
+
+void CoreController::post_set_touch_sleep_mode(bool enabled) {
+    mutate_snapshot([enabled](UiSnapshot& s) {
+        s.device_state.touch_sleep_mode_enabled = enabled;
+    });
+    enqueue_task([this, enabled]() {
+        const auto res = client_.set_touch_sleep_mode(enabled);
+        worker_sync_from_client(
+            res.ok()
+                ? (enabled ? "Touch panel disabled (Sleep mode)" : "Touch panel enabled")
+                : "Could not update touch sleep mode",
+            !res.ok());
     });
 }
 
@@ -3235,6 +3421,15 @@ void CoreController::worker_fetch_wave3_phon_state() {
                 s.device_state.find_my_ringing_left = snap.find_my_state.siren_active;
                 s.device_state.find_my_ringing_right = snap.find_my_state.siren_active;
             }
+            if (snap.has_build_info) {
+                s.phon_has_build_info = true;
+                s.phon_build_info = snap.build_info;
+                if (snap.build_info.active_bank == 1u || snap.build_info.active_bank == 2u) {
+                    s.phon_active_bank = snap.build_info.active_bank;
+                }
+                const phon::PhonDeviceState ds = snap.has_device_state ? snap.device_state : phon::PhonDeviceState{};
+                s.device_state.firmware_version = format_phon_firmware_version(&snap, ds);
+            }
             if (snap.last_mutation_rolled_back) {
                 s.status_message = snap.last_error_message.empty()
                     ? "Change was not confirmed by headphones"
@@ -3285,6 +3480,13 @@ void CoreController::worker_fetch_crash_dump_silently() {
     }
     if (auto dump = phon_client_->read_crash_dump(2000); dump.ok() && dump.value->present) {
         auto notice = dsp::format_crash_dump_notice(*dump.value);
+        {
+            std::lock_guard<std::mutex> lk(settings_mutex_);
+            if (!settings_.dismissed_crash_fingerprint.empty() &&
+                notice.fingerprint == settings_.dismissed_crash_fingerprint) {
+                notice.dismissed = true;
+            }
+        }
         mutate_snapshot([&notice](UiSnapshot& s) {
             s.crash_dump = std::move(notice);
         });
@@ -4522,7 +4724,20 @@ void CoreController::post_export_crash_dump(std::string output_path) {
     if (!notice.present || notice.formatted_report.empty()) {
         return;
     }
+    if (!notice.fingerprint.empty()) {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        settings_.dismissed_crash_fingerprint = notice.fingerprint;
+    }
     enqueue_task([this, notice, output_path = std::move(output_path)]() {
+        if (!notice.fingerprint.empty()) {
+            DesktopSettings copy{};
+            {
+                std::lock_guard<std::mutex> lk(settings_mutex_);
+                settings_.dismissed_crash_fingerprint = notice.fingerprint;
+                copy = settings_;
+            }
+            save_desktop_settings_to_disk(copy);
+        }
         std::filesystem::path target = output_path.empty()
             ? (std::filesystem::current_path() / "phon_crash_report.txt")
             : std::filesystem::path(output_path);
@@ -4550,9 +4765,22 @@ void CoreController::post_export_crash_dump(std::string output_path) {
 }
 
 void CoreController::post_dismiss_crash_dump() {
-    mutate_snapshot([](UiSnapshot& s) {
+    std::string fp;
+    mutate_snapshot([&fp](UiSnapshot& s) {
         s.crash_dump.dismissed = true;
+        fp = s.crash_dump.fingerprint;
     });
+    if (!fp.empty()) {
+        DesktopSettings copy{};
+        {
+            std::lock_guard<std::mutex> lk(settings_mutex_);
+            settings_.dismissed_crash_fingerprint = fp;
+            copy = settings_;
+        }
+        enqueue_task([copy = std::move(copy)]() {
+            save_desktop_settings_to_disk(copy);
+        });
+    }
 }
 
 void CoreController::post_inject_demo_crash_dump_for_preview() {
@@ -4567,9 +4795,460 @@ void CoreController::post_inject_demo_crash_dump_for_preview() {
     demo.psr = 0x00000021u;
     demo.last_log = "dsp_peq_commit ok -> silent watchdog reset";
     auto notice = dsp::format_crash_dump_notice(demo);
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        if (!settings_.dismissed_crash_fingerprint.empty() &&
+            notice.fingerprint == settings_.dismissed_crash_fingerprint) {
+            notice.dismissed = true;
+        }
+    }
     mutate_snapshot([&notice](UiSnapshot& s) {
         s.crash_dump = std::move(notice);
     });
+}
+
+void CoreController::post_switch_phon_bank(uint8_t target_bank) {
+    if (target_bank != 1u && target_bank != 2u) {
+        return;
+    }
+    enqueue_task([this, target_bank]() {
+        if (worker_firmware_flavor_ != phon::FirmwareFlavor::Phon || !phon_client_) {
+            mutate_snapshot([](UiSnapshot& s) {
+                s.status_message = "Connect a Phon headset to switch firmware banks";
+                s.status_is_error = true;
+            });
+            return;
+        }
+        const auto res = phon_client_->switch_bank(target_bank, 3000);
+        if (!res.ok()) {
+            mutate_snapshot([&res](UiSnapshot& s) {
+                s.status_message = res.error.message.empty()
+                    ? "Could not switch firmware bank"
+                    : res.error.message;
+                s.status_is_error = true;
+            });
+            return;
+        }
+        if (phon_client_->is_connected()) {
+            (void)phon_client_->get_build_info(2000);
+            if (auto st = phon_client_->get_device_state(2000); st.ok()) {
+                worker_phon_state_ = *st.value;
+            }
+            worker_sync_from_phon("Switched to Bank " + std::to_string(target_bank));
+        } else {
+            mutate_snapshot([target_bank](UiSnapshot& s) {
+                s.phon_active_bank = target_bank;
+                s.status_message = "Switching to Bank " + std::to_string(target_bank) + " (headset restarting)";
+                s.status_is_error = false;
+            });
+        }
+    });
+}
+
+void CoreController::post_reboot_phon_dfu() {
+    enqueue_task([this]() {
+        if (worker_firmware_flavor_ != phon::FirmwareFlavor::Phon || !phon_client_) {
+            mutate_snapshot([](UiSnapshot& s) {
+                s.status_message = "Connect a Phon headset to reboot into USB DFU";
+                s.status_is_error = true;
+            });
+            return;
+        }
+        const auto res = phon_client_->reboot_maskrom_dfu(3000);
+        if (!res.ok()) {
+            mutate_snapshot([&res](UiSnapshot& s) {
+                s.status_message = res.error.message.empty()
+                    ? "Could not reboot into USB DFU"
+                    : res.error.message;
+                s.status_is_error = true;
+            });
+            return;
+        }
+        mutate_snapshot([](UiSnapshot& s) {
+            s.status_message = "Headphones rebooting to USB DFU mode";
+            s.status_is_error = false;
+        });
+    });
+}
+
+void CoreController::post_fetch_device_logs() {
+    mutate_snapshot([](UiSnapshot& s) {
+        s.device_logs_loading = true;
+        s.device_logs_error.clear();
+    });
+    enqueue_task([this]() {
+        if (worker_firmware_flavor_ != phon::FirmwareFlavor::Phon || !phon_client_) {
+            mutate_snapshot([](UiSnapshot& s) {
+                s.device_logs_loading = false;
+                s.device_logs_error = "Connect a Phon headset to read logs";
+            });
+            return;
+        }
+
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const std::string now_str = format_epoch_ms_timestamp(now_ms);
+
+        std::vector<DeviceLogEntry> entries;
+        uint64_t next_id = 1;
+        uint32_t seq_order = 0;
+        std::string err_msg;
+
+        auto crash_res = phon_client_->read_all_crash_dumps(3000);
+        if (crash_res.ok()) {
+            for (const auto& slot : *crash_res.value) {
+                DeviceLogEntry e{};
+                e.id = next_id++;
+                e.kind = DeviceLogKind::Crash;
+                e.captured_epoch_ms = now_ms;
+                e.captured_at = now_str;
+                e.uptime_ms = slot.uptime_ms;
+                e.sort_order = seq_order++;
+                e.bank = slot.bank;
+                e.crc_valid = slot.crc_valid;
+                e.summary = "Crash slot #" + std::to_string(slot.slot_index) +
+                            " · " + (slot.reason.empty() ? std::string("Reset") : slot.reason) +
+                            " · Bank " + std::to_string(slot.bank) +
+                            " · +" + format_uptime_short(slot.uptime_ms);
+                e.full_text = slot.formatted;
+                entries.push_back(std::move(e));
+            }
+        } else {
+            err_msg = crash_res.error.message;
+        }
+
+        auto log_res = phon_client_->read_device_logs(3000);
+        if (log_res.ok()) {
+            std::istringstream iss(*log_res.value);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                const std::string trimmed = trim_copy(line);
+                if (trimmed.empty()) {
+                    continue;
+                }
+                DeviceLogEntry e{};
+                e.id = next_id++;
+                e.kind = DeviceLogKind::Runtime;
+                e.captured_epoch_ms = now_ms;
+                e.captured_at = now_str;
+                e.uptime_ms = parse_uptime_prefix_ms(trimmed);
+                e.sort_order = seq_order++;
+                e.summary = trimmed;
+                e.full_text = trimmed;
+                entries.push_back(std::move(e));
+            }
+        } else if (err_msg.empty()) {
+            err_msg = log_res.error.message;
+        }
+
+        const bool failed_both = !crash_res.ok() && !log_res.ok();
+        mutate_snapshot([&](UiSnapshot& s) {
+            s.device_logs = std::move(entries);
+            s.device_logs_loading = false;
+            s.device_logs_error = failed_both ? err_msg : std::string{};
+            if (!failed_both) {
+                s.status_message = "Loaded " + std::to_string(s.device_logs.size()) + " device log entries";
+                s.status_is_error = false;
+            }
+        });
+    });
+}
+
+void CoreController::post_export_device_logs(std::string output_path) {
+    const auto logs = snapshot()->device_logs;
+    if (logs.empty()) {
+        mutate_snapshot([](UiSnapshot& s) {
+            s.status_message = "No device logs loaded to export";
+            s.status_is_error = true;
+        });
+        return;
+    }
+    enqueue_task([this, logs, output_path = std::move(output_path)]() {
+        std::filesystem::path target = output_path.empty()
+            ? (std::filesystem::current_path() / "phon_device_logs.txt")
+            : std::filesystem::path(output_path);
+        std::error_code ec;
+        if (target.has_parent_path()) {
+            std::filesystem::create_directories(target.parent_path(), ec);
+        }
+        std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            mutate_snapshot([](UiSnapshot& s) {
+                s.status_message = "Could not export device logs";
+                s.status_is_error = true;
+            });
+            return;
+        }
+        for (const auto& entry : logs) {
+            ofs << "[" << entry.captured_at << "] "
+                << (entry.kind == DeviceLogKind::Crash ? "[CRASH] " : "[LOG] ")
+                << entry.full_text << "\n";
+        }
+        ofs.flush();
+        mutate_snapshot([p = target.filename().string()](UiSnapshot& s) {
+            s.last_logs_exported_path = p;
+            s.status_message = "Exported device logs: " + p;
+            s.status_is_error = false;
+        });
+    });
+}
+
+void CoreController::set_auto_update_checks_enabled(bool enabled) {
+    auto_update_checks_enabled_.store(enabled, std::memory_order_release);
+}
+
+void CoreController::post_check_for_updates(bool manual) {
+    mutate_snapshot([](UiSnapshot& s) {
+        s.update_check_in_progress = true;
+        s.update_banner_dismissed = false;
+    });
+    enqueue_task([this, manual]() {
+        worker_run_github_update_check(manual);
+    });
+}
+
+void CoreController::post_set_update_check_interval(UpdateCheckInterval interval) {
+    DesktopSettings copy{};
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        settings_.update_check_interval = interval;
+        copy = settings_;
+    }
+    mutate_snapshot([interval](UiSnapshot& s) {
+        s.update_check_interval = interval;
+        s.status_message = std::string("Update checks set to ") + update_interval_label(interval);
+        s.status_is_error = false;
+    });
+    enqueue_task([copy = std::move(copy)]() {
+        save_desktop_settings_to_disk(copy);
+    });
+}
+
+void CoreController::post_skip_update_tags(std::string app_tag, std::string fw_tag) {
+    DesktopSettings copy{};
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        settings_.skipped_app_tag = app_tag;
+        settings_.skipped_fw_tag = fw_tag;
+        copy = settings_;
+    }
+    mutate_snapshot([&app_tag, &fw_tag](UiSnapshot& s) {
+        s.skipped_app_tag = app_tag;
+        s.skipped_fw_tag = fw_tag;
+        s.update_banner_dismissed = true;
+    });
+    enqueue_task([copy = std::move(copy)]() {
+        save_desktop_settings_to_disk(copy);
+    });
+}
+
+void CoreController::post_dismiss_update_banner() {
+    mutate_snapshot([](UiSnapshot& s) {
+        s.update_banner_dismissed = true;
+    });
+}
+
+void CoreController::post_load_phonota_bytes(
+    std::vector<uint8_t> bytes,
+    std::string filename,
+    bool auto_install) {
+    enqueue_task([this, bytes = std::move(bytes), filename = std::move(filename), auto_install]() mutable {
+        worker_inspect_firmware_bytes(std::move(bytes), std::move(filename), false);
+        if (auto_install && worker_firmware_flavor_ == phon::FirmwareFlavor::Phon && worker_ufw_valid_for_phon_) {
+            post_execute_ota();
+        }
+    });
+}
+
+void CoreController::post_install_github_firmware_update(
+    std::string asset_download_url,
+    std::string sha256sums_url,
+    std::string asset_name) {
+    mutate_snapshot([](UiSnapshot& s) {
+        s.update_downloading_fw = true;
+        s.status_message = "Downloading & verifying firmware update...";
+        s.status_is_error = false;
+    });
+    enqueue_task([this, asset_download_url = std::move(asset_download_url),
+                  sha256sums_url = std::move(sha256sums_url),
+                  asset_name = std::move(asset_name)]() {
+        GitHubReleaseChecker checker;
+        auto dl = checker.download_and_verify_firmware(asset_download_url, sha256sums_url, asset_name);
+        if (!dl.ok()) {
+            mutate_snapshot([&dl](UiSnapshot& s) {
+                s.update_downloading_fw = false;
+                s.status_message = dl.error.message.empty()
+                    ? "Firmware verification failed — update aborted"
+                    : dl.error.message;
+                s.status_is_error = true;
+            });
+            return;
+        }
+        worker_inspect_firmware_bytes(std::move(*dl.value), asset_name, false);
+        mutate_snapshot([](UiSnapshot& s) {
+            s.update_downloading_fw = false;
+        });
+        if (worker_firmware_flavor_ == phon::FirmwareFlavor::Phon && worker_ufw_valid_for_phon_) {
+            post_execute_ota();
+        }
+    });
+}
+
+void CoreController::worker_run_github_update_check(bool manual) {
+    DesktopSettings cfg_copy{};
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        cfg_copy = settings_;
+    }
+
+    const int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    if (!manual) {
+        if (!auto_update_checks_enabled_.load(std::memory_order_acquire)) {
+            mutate_snapshot([](UiSnapshot& s) { s.update_check_in_progress = false; });
+            return;
+        }
+        if (cfg_copy.update_check_interval == UpdateCheckInterval::Off ||
+            cfg_copy.update_check_interval == UpdateCheckInterval::ManualOnly) {
+            mutate_snapshot([](UiSnapshot& s) { s.update_check_in_progress = false; });
+            return;
+        }
+        if (cfg_copy.last_update_check_epoch_s > 0) {
+            const int64_t elapsed = now_s - cfg_copy.last_update_check_epoch_s;
+            if (cfg_copy.update_check_interval == UpdateCheckInterval::Daily && elapsed < 86400) {
+                mutate_snapshot([](UiSnapshot& s) { s.update_check_in_progress = false; });
+                return;
+            }
+            if (cfg_copy.update_check_interval == UpdateCheckInterval::Weekly && elapsed < 604800) {
+                mutate_snapshot([](UiSnapshot& s) { s.update_check_in_progress = false; });
+                return;
+            }
+        }
+    }
+
+    const auto snap_now = snapshot();
+    const bool phon_connected =
+        (worker_firmware_flavor_ == phon::FirmwareFlavor::Phon) &&
+        phon_client_ && phon_client_->is_connected();
+    std::string fw_ver;
+    bool fw_is_rel = false;
+    if (phon_connected) {
+        if (snap_now->phon_has_build_info) {
+            const auto& bi = snap_now->phon_build_info;
+            fw_is_rel = bi.is_release;
+            fw_ver = bi.is_release && !bi.version_string.empty()
+                ? bi.version_string
+                : (std::to_string(bi.major) + "." + std::to_string(bi.minor) + "." + std::to_string(bi.patch));
+        } else {
+            fw_ver = snap_now->device_state.firmware_version;
+        }
+    }
+
+    GitHubReleaseChecker checker;
+    UpdateCheckSummary sum = checker.check_for_updates(
+        OPENHAYLOU_DESKTOP_VERSION,
+        phon_connected,
+        fw_ver,
+        fw_is_rel,
+        "phon-s40-");
+
+    if (sum.ok) {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        settings_.last_update_check_epoch_s = sum.checked_epoch_s;
+        cfg_copy = settings_;
+        save_desktop_settings_to_disk(cfg_copy);
+    }
+
+    const bool matches_skipped =
+        (!sum.app_update.available && !sum.fw_update.available) ||
+        (sum.app_update.tag_name == cfg_copy.skipped_app_tag &&
+         sum.fw_update.tag_name == cfg_copy.skipped_fw_tag);
+
+    mutate_snapshot([&](UiSnapshot& s) {
+        s.update_check_in_progress = false;
+        s.update_summary = sum;
+        if (sum.ok) {
+            s.last_update_check_epoch_s = sum.checked_epoch_s;
+        }
+        if (manual) {
+            s.update_banner_dismissed = false;
+            if (!sum.ok) {
+                s.status_message = sum.error_message.empty() ? "Could not check for updates" : sum.error_message;
+                s.status_is_error = true;
+            } else if (sum.app_update.available || sum.fw_update.available) {
+                s.status_message = "Update available";
+                s.status_is_error = false;
+            } else {
+                s.status_message = "Everything is up to date";
+                s.status_is_error = false;
+            }
+        } else if (matches_skipped) {
+            s.update_banner_dismissed = true;
+        } else {
+            s.update_banner_dismissed = false;
+        }
+    });
+}
+
+DesktopSettings CoreController::load_desktop_settings_from_disk() {
+    DesktopSettings out{};
+    const auto file = pro_eq_cache_dir().parent_path() / "settings.ini";
+    std::ifstream ifs(file, std::ios::binary);
+    if (!ifs) {
+        return out;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = trim_copy(std::string_view(line).substr(0, eq));
+        const std::string val = trim_copy(std::string_view(line).substr(eq + 1));
+        if (key == "dismissed_crash_fingerprint") {
+            out.dismissed_crash_fingerprint = val;
+        } else if (key == "update_check_interval") {
+            out.update_check_interval = parse_update_interval_key(val);
+        } else if (key == "last_update_check_epoch_s") {
+            out.last_update_check_epoch_s = std::strtoll(val.c_str(), nullptr, 10);
+        } else if (key == "skipped_app_tag") {
+            out.skipped_app_tag = val;
+        } else if (key == "skipped_fw_tag") {
+            out.skipped_fw_tag = val;
+        }
+    }
+    return out;
+}
+
+void CoreController::save_desktop_settings_to_disk(const DesktopSettings& settings) {
+    std::error_code ec;
+    const auto dir = pro_eq_cache_dir().parent_path();
+    std::filesystem::create_directories(dir, ec);
+    const auto file = dir / "settings.ini";
+    const auto tmp = dir / "settings.ini.tmp";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        return;
+    }
+    auto sanitize_val = [](std::string s) {
+        std::replace(s.begin(), s.end(), '\n', ' ');
+        std::replace(s.begin(), s.end(), '\r', ' ');
+        return s;
+    };
+    ofs << "dismissed_crash_fingerprint=" << sanitize_val(settings.dismissed_crash_fingerprint) << "\n"
+        << "update_check_interval=" << update_interval_key(settings.update_check_interval) << "\n"
+        << "last_update_check_epoch_s=" << settings.last_update_check_epoch_s << "\n"
+        << "skipped_app_tag=" << sanitize_val(settings.skipped_app_tag) << "\n"
+        << "skipped_fw_tag=" << sanitize_val(settings.skipped_fw_tag) << "\n";
+    ofs.close();
+    std::filesystem::rename(tmp, file, ec);
 }
 
 } // namespace openhaylou::desktop

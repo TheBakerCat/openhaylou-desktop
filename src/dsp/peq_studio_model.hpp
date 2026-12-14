@@ -9,6 +9,7 @@
 #include "phon/crash_report.hpp"
 #include "phon/phon_gatt.hpp"
 #include "phon/peq_studio.hpp"
+#include "phon/ufw.hpp"
 
 #include <algorithm>
 #include <array>
@@ -352,6 +353,7 @@ struct CrashDumpNotice {
     bool crc_valid = false;
     uint32_t uptime_ms = 0;
     uint32_t active_bank_base = 0;
+    std::string fingerprint;
     std::string summary;
     std::string formatted_report;
     std::string last_exported_path;
@@ -520,6 +522,15 @@ inline CrashDumpNotice format_crash_dump_notice(const phon::PhonCrashDump& dump)
         << uptime_s << " s, " << (dump.crc_valid ? "CRC verified" : "partial") << ")";
     notice.summary = sum.str();
     notice.formatted_report = phon::format_crash_dump_report(dump, false);
+
+    std::ostringstream fp_src;
+    fp_src << "v1|" << (dump.crc_valid ? 1 : 0) << "|"
+           << dump.active_bank_base << "|" << dump.uptime_ms << "|"
+           << dump.reti << "|" << dump.rets << "|" << dump.psr << "|"
+           << dump.last_log << "|" << notice.formatted_report;
+    const std::string fp_bytes = fp_src.str();
+    notice.fingerprint = phon::sha256_hex(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(fp_bytes.data()), fp_bytes.size()));
     return notice;
 }
 

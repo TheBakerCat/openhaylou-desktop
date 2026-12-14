@@ -26,6 +26,9 @@ enum class IconId {
     Check,
     Close,
     Lock,
+    ChevronDown,
+    Download,
+    Logs,
 };
 
 // Crisp 16x16 (1.5px stroke, round cap/join) navigation and action icons.

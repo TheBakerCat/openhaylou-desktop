@@ -11,11 +11,13 @@
 #include "ui/theme.hpp"
 
 #include <cairo.h>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace openhaylou::desktop::ui {
@@ -68,11 +70,18 @@ public:
     void set_active_tab(NavTab tab) noexcept { active_tab_ = tab; }
     [[nodiscard]] NavTab active_tab() const noexcept { return active_tab_; }
 
+    void set_clipboard_handler(std::function<void(std::string_view)> cb) { clipboard_cb_ = std::move(cb); }
+    void set_open_url_handler(std::function<void(std::string_view)> cb) { open_url_cb_ = std::move(cb); }
+    [[nodiscard]] bool is_animating() const noexcept;
+
     [[nodiscard]] bool is_dragging() const noexcept {
         return dragging_band_.has_value() || dragging_pro_band_id_.has_value() || !dragging_slider_id_.empty();
     }
     [[nodiscard]] bool is_editing_text() const noexcept {
         return editing_name_ || editing_auracast_code_ || editing_eq_preset_name_;
+    }
+    [[nodiscard]] bool has_open_modal() const noexcept {
+        return logs_modal_open_ || update_modal_open_ || (confirm_dialog_ != ConfirmDialogKind::None);
     }
     [[nodiscard]] UiCursor desired_cursor() const noexcept;
     void cancel_drag();
@@ -132,6 +141,38 @@ private:
         std::function<void(double value, bool commit)> on_change;
     };
 
+    enum class ConfirmDialogKind : uint8_t {
+        None = 0,
+        SwitchBank = 1,
+        RebootDfu = 2,
+    };
+
+    enum class LogFilterKind : uint8_t {
+        All = 0,
+        Crashes = 1,
+        Runtime = 2,
+    };
+
+    struct CollapsibleState {
+        bool initialized = false;
+        bool expanded = false;
+        double progress = 0.0;
+    };
+
+    void switch_tab_animated(NavTab tab) noexcept;
+    double collapsible_progress(std::string_view id, bool default_expanded);
+    bool is_collapsible_expanded(std::string_view id, bool default_expanded) const;
+    void toggle_collapsible(std::string_view id, bool default_expanded);
+    void draw_collapsible_header(
+        cairo_t* cr,
+        std::string id,
+        Rect header_r,
+        std::string_view title,
+        std::string_view status_pill,
+        double progress,
+        bool default_expanded,
+        const ThemePalette& p);
+
     void register_hit(std::string id, Rect r, std::function<void()> on_click);
     [[nodiscard]] bool is_hovered(std::string_view id) const;
 
@@ -175,10 +216,14 @@ private:
     void render_sound_tab(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
     void render_studio_tab(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
     void render_crash_dump_banner(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
+    void render_update_available_banner(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
     void render_smart_anc_tab(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
     void render_controls_tab(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
     void render_devices_tab(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
     void render_update_tab(cairo_t* cr, Rect r, const UiSnapshot& snap, const ThemePalette& p);
+    void render_device_logs_modal(cairo_t* cr, double logical_w, double logical_h, const UiSnapshot& snap, const ThemePalette& p);
+    void render_update_modal(cairo_t* cr, double logical_w, double logical_h, const UiSnapshot& snap, const ThemePalette& p);
+    void render_confirm_modal(cairo_t* cr, double logical_w, double logical_h, const UiSnapshot& snap, const ThemePalette& p);
 
     bool update_eq_drag(double lx, double ly);
     bool update_pro_peq_drag(double lx, double ly);
@@ -227,6 +272,33 @@ private:
     double studio_max_scroll_ = 0.0;
     double controls_scroll_y_ = 0.0;
     double controls_max_scroll_ = 0.0;
+    double update_scroll_y_ = 0.0;
+    double update_max_scroll_ = 0.0;
+
+    std::chrono::steady_clock::time_point last_frame_time_{};
+    bool has_frame_time_ = false;
+    double last_dt_ = 1.0 / 60.0;
+    double tab_transition_progress_ = 1.0;
+    double modal_transition_progress_ = 0.0;
+    bool animating_now_ = false;
+    std::unordered_map<std::string, CollapsibleState> collapsibles_;
+
+    bool logs_modal_open_ = false;
+    LogFilterKind logs_filter_ = LogFilterKind::All;
+    bool logs_sort_newest_first_ = true;
+    size_t logs_scroll_offset_ = 0;
+    std::optional<uint64_t> selected_log_id_;
+    std::string transient_copy_notice_;
+
+    bool update_modal_open_ = false;
+    bool update_select_app_ = true;
+    bool update_select_fw_ = true;
+
+    ConfirmDialogKind confirm_dialog_ = ConfirmDialogKind::None;
+    uint8_t confirm_target_bank_ = 1;
+
+    std::function<void(std::string_view)> clipboard_cb_;
+    std::function<void(std::string_view)> open_url_cb_;
 };
 
 } // namespace openhaylou::desktop::ui

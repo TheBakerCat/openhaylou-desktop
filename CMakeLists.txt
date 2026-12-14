@@ -9,7 +9,16 @@ if(APPLE)
 endif()
 
 option(OPENHAYLOU_DESKTOP_BUILD_TESTS "Build desktop concurrency and UI stress tests" ON)
+option(OPENHAYLOU_ENABLE_DEMO_MODELS "Include demo/simulated devices in UI" OFF)
 set(LIBPHON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libphon" CACHE PATH "Path to libphon source directory")
+
+if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR OPENHAYLOU_DESKTOP_BUILD_TESTS)
+    set(_OPENHAYLOU_DEMO_VAL 1)
+elseif(OPENHAYLOU_ENABLE_DEMO_MODELS)
+    set(_OPENHAYLOU_DEMO_VAL 1)
+else()
+    set(_OPENHAYLOU_DEMO_VAL 0)
+endif()
 
 set(_OPENHAYLOU_PHON_TARGET "")
 if(TARGET phon::core)
@@ -115,6 +124,7 @@ endif()
 # --- Desktop library ---
 set(OPENHAYLOU_DESKTOP_LIB_SOURCES
     src/core_controller.cpp
+    src/github_updater.cpp
     src/platform/platform_common.cpp
     src/platform/platform_linux.cpp
     src/platform/platform_windows.cpp
@@ -141,6 +151,11 @@ set_target_properties(openhaylou_desktop_lib PROPERTIES
 
 target_include_directories(openhaylou_desktop_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_definitions(openhaylou_desktop_lib PUBLIC
+    OPENHAYLOU_ENABLE_DEMO_MODELS=${_OPENHAYLOU_DEMO_VAL}
+    OPENHAYLOU_DESKTOP_VERSION="${PROJECT_VERSION}"
 )
 
 if(MSVC)

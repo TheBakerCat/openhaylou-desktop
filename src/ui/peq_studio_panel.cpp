@@ -71,27 +71,48 @@ void DesktopStudioUi::render_crash_dump_banner(
     Rect r,
     const UiSnapshot& snap,
     const ThemePalette& p) {
+    const Color surface_bg = (p.mode == ThemeMode::Dark)
+        ? Color::hex(0x2B2118)
+        : Color::hex(0xFDF3E7);
+    const Color border_col = p.warning.with_alpha(p.mode == ThemeMode::Dark ? 0.65 : 0.55);
+
     draw_rounded_rect(cr, r, LayoutMetrics::kControlRadius);
-    set_source(cr, p.bg_card);
+    set_source(cr, surface_bg);
     cairo_fill_preserve(cr);
-    set_source(cr, p.warning.with_alpha(0.35));
-    cairo_set_line_width(cr, 1.0);
+    set_source(cr, border_col);
+    cairo_set_line_width(cr, 1.25);
     cairo_stroke(cr);
 
-    // Subtle status dot on left
-    cairo_arc(cr, r.x + 16.0, r.y + r.h * 0.5, LayoutMetrics::kStatusDotRadius, 0.0, 2.0 * kPi);
+    // Crisp 3px left warning bar (nested inside 10px radius)
+    draw_rounded_rect(cr, {r.x + 1.0, r.y + 6.0, 3.0, r.h - 12.0}, 1.5);
     set_source(cr, p.warning);
     cairo_fill(cr);
 
-    const double dismiss_w = 72.0;
-    const double export_w = 118.0;
+    const double dismiss_w = 76.0;
+    const double export_w = 112.0;
+    const double view_w = 92.0;
     const Rect dismiss_rect{r.x + r.w - 12.0 - dismiss_w, r.y + (r.h - 28.0) * 0.5, dismiss_w, 28.0};
     const Rect export_rect{dismiss_rect.x - 8.0 - export_w, r.y + (r.h - 28.0) * 0.5, export_w, 28.0};
+    const Rect view_rect{export_rect.x - 8.0 - view_w, r.y + (r.h - 28.0) * 0.5, view_w, 28.0};
 
-    const TextStyle msg_ts{FontRole::SansRegular, 13.0, false, 0.0};
-    const double max_msg_w = std::max(120.0, export_rect.x - (r.x + 30.0) - 12.0);
+    const TextStyle msg_ts{FontRole::SansMedium, 13.0, false, 0.0};
+    const double max_msg_w = std::max(120.0, view_rect.x - (r.x + 20.0) - 12.0);
     const std::string fit_msg = text_.ellipsize(snap.crash_dump.summary, msg_ts, max_msg_w);
-    text_.draw_in_row(cr, fit_msg, r.x + 30.0, r.y, r.h, msg_ts, p.text_primary);
+    text_.draw_in_row(cr, fit_msg, r.x + 18.0, r.y, r.h, msg_ts, p.text_primary);
+
+    draw_button(
+        cr,
+        "crash_view_logs_btn",
+        view_rect,
+        "View logs",
+        ButtonVisual::Secondary,
+        p,
+        [this]() {
+            logs_modal_open_ = true;
+            logs_filter_ = LogFilterKind::Crashes;
+            logs_scroll_offset_ = 0;
+            controller_.post_fetch_device_logs();
+        });
 
     draw_button(
         cr,
@@ -127,10 +148,28 @@ void DesktopStudioUi::render_studio_tab(
     const double gap = LayoutMetrics::kSectionGap;
     const double preamp_bar_h = studio.auto_preamp_enabled ? 0.0 : 48.0;
     const double peq_card_h = 492.0 + preamp_bar_h;
-    const double bottom_h = 368.0;
-    const double hw_row_h = 328.0;
+
+    const double hdr_h = 48.0;
+    const double ae_prog = collapsible_progress("studio_autoeq", false);
+    const double psy_prog = collapsible_progress("studio_psycho", false);
+    const double conv_prog = collapsible_progress("studio_convolver", false);
+    const double per_prog = collapsible_progress("studio_peripherals", false);
+
+    const double ae_body_h = 324.0;
+    const double psy_body_h = 336.0;
+    const double conv_body_h = 280.0;
+    const double per_body_h = 296.0;
+
+    const double ae_card_h = hdr_h + ae_prog * ae_body_h;
+    const double psy_card_h = hdr_h + psy_prog * psy_body_h;
+    const double row2_h = std::max(ae_card_h, psy_card_h);
+
+    const double conv_card_h = hdr_h + conv_prog * conv_body_h;
+    const double per_card_h = hdr_h + per_prog * per_body_h;
+    const double row3_h = std::max(conv_card_h, per_card_h);
+
     const double total_content_h =
-        peq_card_h + gap + bottom_h + gap + hw_row_h + (has_crash_banner ? 60.0 : 0.0) + 12.0;
+        peq_card_h + gap + row2_h + gap + row3_h + (has_crash_banner ? 60.0 : 0.0) + 12.0;
     studio_max_scroll_ = std::max(0.0, total_content_h - r.h);
     studio_scroll_y_ = std::clamp(studio_scroll_y_, 0.0, studio_max_scroll_);
 
@@ -631,103 +670,140 @@ void DesktopStudioUi::render_studio_tab(
     y += peq_card_h + gap;
 
     // =========================================================================
-    // 2. Asymmetric Secondary Row: AutoEQ / Target Emulation (45%) | Psychoacoustics (55%)
+    // 2. Asymmetric Secondary Row: AutoEQ / Target Emulation (44%) | Psychoacoustics (56%)
     // =========================================================================
     const double left_w = std::floor((r.w - gap) * 0.44);
     const double right_w = r.w - gap - left_w;
 
-    const Rect autoeq_card{r.x, y, left_w, bottom_h};
-    const Rect psycho_card{r.x + left_w + gap, y, right_w, bottom_h};
+    const Rect autoeq_card{r.x, y, left_w, ae_card_h};
+    const Rect psycho_card{r.x + left_w + gap, y, right_w, psy_card_h};
     draw_card(cr, autoeq_card, p);
     draw_card(cr, psycho_card, p);
 
     // --- Left Card: AutoEQ Import & Target Emulation ---
-    text_.draw(
-        cr,
-        "AutoEQ & target emulation",
-        autoeq_card.x + pad,
-        autoeq_card.y + 32.0,
-        {FontRole::SansMedium, 15.5, false, 0.0},
-        p.text_primary);
+    std::string ae_pill = "None";
+    if (!studio.active_emulation_name.empty()) {
+        ae_pill = studio.active_emulation_name;
+    } else if (!studio.active_autoeq_name.empty()) {
+        ae_pill = studio.active_autoeq_name;
+    }
+    draw_collapsible_header(
+        cr, "studio_autoeq", {autoeq_card.x, autoeq_card.y, autoeq_card.w, hdr_h},
+        "AutoEQ & target emulation", ae_pill, ae_prog, false, p);
 
-    const std::string ae_sub = studio.active_autoeq_name.empty()
-        ? "Import ParametricEQ .txt or JSON into the AutoEQ layer"
-        : ("Active AutoEQ: " + studio.active_autoeq_name);
-    text_.draw(
-        cr,
-        text_.ellipsize(ae_sub, {FontRole::SansRegular, 12.5, false, 0.0}, autoeq_card.w - 2.0 * pad),
-        autoeq_card.x + pad,
-        autoeq_card.y + 52.0,
-        {FontRole::SansRegular, 12.5, false, 0.0},
-        p.text_secondary);
+    if (ae_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, autoeq_card.x + 1.0, autoeq_card.y + hdr_h, autoeq_card.w - 2.0, std::max(0.0, autoeq_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (ae_prog < 0.995) {
+            cairo_push_group(cr);
+        }
 
-    const double import_btn_w = autoeq_card.w - 2.0 * pad - 84.0;
-    draw_button(
-        cr,
-        "autoeq_import_sample",
-        {autoeq_card.x + pad, autoeq_card.y + 66.0, import_btn_w, 34.0},
-        "Import AutoEQ S40 profile (.txt)",
-        ButtonVisual::Secondary,
-        p,
-        [this]() {
-            controller_.post_import_autoeq_text(kSampleAutoEqProfile, "Haylou S40 AutoEQ");
-        });
+        const double ay = autoeq_card.y + hdr_h;
+        const std::string ae_sub = studio.active_autoeq_name.empty()
+            ? "Import ParametricEQ .txt or JSON into the AutoEQ layer"
+            : ("Active AutoEQ: " + studio.active_autoeq_name);
+        text_.draw(
+            cr,
+            text_.ellipsize(ae_sub, {FontRole::SansRegular, 12.5, false, 0.0}, autoeq_card.w - 2.0 * pad),
+            autoeq_card.x + pad,
+            ay + 20.0,
+            {FontRole::SansRegular, 12.5, false, 0.0},
+            p.text_secondary);
 
-    draw_button(
-        cr,
-        "autoeq_clear",
-        {autoeq_card.x + pad + import_btn_w + 8.0, autoeq_card.y + 66.0, 76.0, 34.0},
-        "Clear",
-        ButtonVisual::Secondary,
-        p,
-        [this]() {
-            controller_.post_clear_pro_peq_layer(dsp::PeqLayerKind::AutoEq);
-        });
-
-    text_.draw(
-        cr,
-        "Target response emulation",
-        autoeq_card.x + pad,
-        autoeq_card.y + 124.0,
-        {FontRole::SansMedium, 13.5, false, 0.0},
-        p.text_secondary);
-
-    const auto emulations = dsp::builtin_target_emulations();
-    double ey = autoeq_card.y + 136.0;
-    for (size_t i = 0; i < emulations.size(); ++i) {
-        const auto& em = emulations[i];
-        const bool active = (studio.active_emulation_name == em.name);
-        const Rect er{autoeq_card.x + pad, ey, autoeq_card.w - 2.0 * pad, 36.0};
+        const double import_btn_w = autoeq_card.w - 2.0 * pad - 84.0;
         draw_button(
             cr,
-            std::string("emu_") + em.id,
-            er,
-            em.name,
-            active ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            "autoeq_import_sample",
+            {autoeq_card.x + pad, ay + 34.0, import_btn_w, 34.0},
+            "Import AutoEQ S40 profile (.txt)",
+            ButtonVisual::Secondary,
             p,
-            [this, id = std::string(em.id), active]() {
-                if (active) {
-                    controller_.post_clear_pro_peq_layer(dsp::PeqLayerKind::Emulation);
-                } else {
-                    controller_.post_apply_target_emulation(id);
-                }
+            [this]() {
+                controller_.post_import_autoeq_text(kSampleAutoEqProfile, "Haylou S40 AutoEQ");
             });
-        ey += 42.0;
+
+        draw_button(
+            cr,
+            "autoeq_clear",
+            {autoeq_card.x + pad + import_btn_w + 8.0, ay + 34.0, 76.0, 34.0},
+            "Clear",
+            ButtonVisual::Secondary,
+            p,
+            [this]() {
+                controller_.post_clear_pro_peq_layer(dsp::PeqLayerKind::AutoEq);
+            });
+
+        text_.draw(
+            cr,
+            "Target response emulation",
+            autoeq_card.x + pad,
+            ay + 92.0,
+            {FontRole::SansMedium, 13.5, false, 0.0},
+            p.text_secondary);
+
+        const auto emulations = dsp::builtin_target_emulations();
+        double ey = ay + 104.0;
+        for (size_t i = 0; i < emulations.size(); ++i) {
+            const auto& em = emulations[i];
+            const bool active = (studio.active_emulation_name == em.name);
+            const Rect er{autoeq_card.x + pad, ey, autoeq_card.w - 2.0 * pad, 36.0};
+            draw_button(
+                cr,
+                std::string("emu_") + em.id,
+                er,
+                em.name,
+                active ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                p,
+                [this, id = std::string(em.id), active]() {
+                    if (active) {
+                        controller_.post_clear_pro_peq_layer(dsp::PeqLayerKind::Emulation);
+                    } else {
+                        controller_.post_apply_target_emulation(id);
+                    }
+                });
+            ey += 42.0;
+        }
+
+        if (ae_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, ae_prog);
+        }
+        cairo_restore(cr);
+        if (ae_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
+        }
     }
 
     // --- Right Card: Psychoacoustics (C1-C3) ---
-    text_.draw(
-        cr,
-        "Psychoacoustics",
-        psycho_card.x + pad,
-        psycho_card.y + 32.0,
-        {FontRole::SansMedium, 15.5, false, 0.0},
-        p.text_primary);
+    int psy_active_count = 0;
+    if (psy.fletcher_munson_enabled) ++psy_active_count;
+    if (psy.bs2b_preset != dsp::Bs2bPreset::Off) ++psy_active_count;
+    if (psy.mid_side_width_pct != 100) ++psy_active_count;
+    if (psy.warm_tube_enabled) ++psy_active_count;
+    if (psy.psycho_bass_enabled) ++psy_active_count;
+    const std::string psy_pill = psy_active_count > 0
+        ? (std::to_string(psy_active_count) + " active")
+        : "Neutral";
+    draw_collapsible_header(
+        cr, "studio_psycho", {psycho_card.x, psycho_card.y, psycho_card.w, hdr_h},
+        "Psychoacoustics", psy_pill, psy_prog, false, p);
 
-    double py = psycho_card.y + 46.0;
-    const double pw = psycho_card.w - 2.0 * pad;
+    if (psy_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, psycho_card.x + 1.0, psycho_card.y + hdr_h, psycho_card.w - 2.0, std::max(0.0, psycho_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (psy_prog < 0.995) {
+            cairo_push_group(cr);
+        }
 
-    // C1: Fletcher-Munson Equal Loudness
+        double py = psycho_card.y + hdr_h + 12.0;
+        const double pw = psycho_card.w - 2.0 * pad;
     draw_toggle_row(
         cr,
         "psy_fm_toggle",
@@ -909,126 +985,166 @@ void DesktopStudioUi::render_studio_tab(
             else controller_.stage_psychoacoustics(next);
         });
 
-    y += bottom_h + gap;
+        if (psy_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, psy_prog);
+        }
+        cairo_restore(cr);
+        if (psy_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
+        }
+    }
+
+    y += row2_h + gap;
 
     // =========================================================================
     // 3. Wave 2 Hardware Row: 48 kHz Stereo Convolver (0x16) | Peripherals (0x20)
     // =========================================================================
-    const Rect conv_card{r.x, y, left_w, hw_row_h};
-    const Rect per_card{r.x + left_w + gap, y, right_w, hw_row_h};
+    const Rect conv_card{r.x, y, left_w, conv_card_h};
+    const Rect per_card{r.x + left_w + gap, y, right_w, per_card_h};
     draw_card(cr, conv_card, p);
     draw_card(cr, per_card, p);
 
     // --- Left Card: 48 kHz Partitioned Stereo Convolver (.wav / .irs) ---
-    text_.draw(
-        cr,
-        "Convolver (48 kHz IR)",
-        conv_card.x + pad,
-        conv_card.y + 32.0,
-        {FontRole::SansMedium, 15.5, false, 0.0},
-        p.text_primary);
+    const std::string conv_pill = conv.enabled
+        ? (conv.loaded_ir_name.empty() ? "Enabled" : conv.loaded_ir_name)
+        : "Off";
+    draw_collapsible_header(
+        cr, "studio_convolver", {conv_card.x, conv_card.y, conv_card.w, hdr_h},
+        "Convolver (48 kHz)", conv_pill, conv_prog, false, p);
 
-    draw_button(
-        cr,
-        "conv_clear_ir",
-        {conv_card.x + conv_card.w - pad - 64.0, conv_card.y + 14.0, 64.0, 26.0},
-        "Clear",
-        ButtonVisual::Secondary,
-        p,
-        [this]() { controller_.post_clear_convolver_ir(); });
+    if (conv_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, conv_card.x + 1.0, conv_card.y + hdr_h, conv_card.w - 2.0, std::max(0.0, conv_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (conv_prog < 0.995) {
+            cairo_push_group(cr);
+        }
 
-    const std::string ir_meta = conv.loaded_taps > 0
-        ? (std::to_string(conv.loaded_taps) + " taps · " + std::to_string(conv.channels) + "ch · " +
-           std::to_string(conv.sample_rate_hz / 1000) + " kHz")
-        : "No impulse loaded (max 1024 taps)";
-    text_.draw(
-        cr,
-        text_.ellipsize(conv.loaded_ir_name.empty() ? ir_meta : (conv.loaded_ir_name + " (" + ir_meta + ")"),
-                        {FontRole::SansRegular, 12.0, true, 0.0}, conv_card.w - 2.0 * pad),
-        conv_card.x + pad,
-        conv_card.y + 52.0,
-        {FontRole::SansRegular, 12.0, true, 0.0},
-        p.text_secondary);
-
-    draw_toggle_row(
-        cr,
-        "conv_enable_toggle",
-        {conv_card.x + pad - 8.0, conv_card.y + 62.0, conv_card.w - 2.0 * pad + 16.0, 34.0},
-        "Enable convolver",
-        "",
-        conv.enabled,
-        p,
-        [this, conv]() {
-            controller_.post_set_convolver_params(!conv.enabled, conv.wet_pct, conv.gain_db_x10);
-        });
-
-    static constexpr const char* kConvPresetNames[3] = {
-        "Studio Nearfield",
-        "Warm Room",
-        "Tight Monitor",
-    };
-    const double conv_inner_w = conv_card.w - 2.0 * pad;
-    const double conv_preset_w = (conv_inner_w - 12.0) / 3.0;
-    for (uint8_t pi = 0; pi < 3u; ++pi) {
-        const bool is_active = conv.loaded_ir_name == kConvPresetNames[pi];
+        const double cy = conv_card.y + hdr_h + 4.0;
         draw_button(
             cr,
-            "conv_preset_" + std::to_string(pi),
-            {conv_card.x + pad + pi * (conv_preset_w + 6.0), conv_card.y + 102.0, conv_preset_w, 32.0},
-            kConvPresetNames[pi],
-            is_active ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+            "conv_clear_ir",
+            {conv_card.x + conv_card.w - pad - 64.0, cy + 8.0, 64.0, 26.0},
+            "Clear",
+            ButtonVisual::Secondary,
             p,
-            [this, pi]() { controller_.post_load_convolver_builtin_preset(pi); });
+            [this]() { controller_.post_clear_convolver_ir(); });
+
+        const std::string ir_meta = conv.loaded_taps > 0
+            ? (std::to_string(conv.loaded_taps) + " taps · " + std::to_string(conv.channels) + "ch · " +
+               std::to_string(conv.sample_rate_hz / 1000) + " kHz")
+            : "No impulse loaded (max 1024 taps)";
+        text_.draw(
+            cr,
+            text_.ellipsize(conv.loaded_ir_name.empty() ? ir_meta : (conv.loaded_ir_name + " (" + ir_meta + ")"),
+                            {FontRole::SansRegular, 12.0, true, 0.0}, conv_card.w - 2.0 * pad - 72.0),
+            conv_card.x + pad,
+            cy + 24.0,
+            {FontRole::SansRegular, 12.0, true, 0.0},
+            p.text_secondary);
+
+        draw_toggle_row(
+            cr,
+            "conv_enable_toggle",
+            {conv_card.x + pad - 8.0, cy + 38.0, conv_card.w - 2.0 * pad + 16.0, 34.0},
+            "Enable convolver",
+            "",
+            conv.enabled,
+            p,
+            [this, conv]() {
+                controller_.post_set_convolver_params(!conv.enabled, conv.wet_pct, conv.gain_db_x10);
+            });
+
+        static constexpr const char* kConvPresetNames[3] = {
+            "Studio Nearfield",
+            "Warm Room",
+            "Tight Monitor",
+        };
+        const double conv_inner_w = conv_card.w - 2.0 * pad;
+        const double conv_preset_w = (conv_inner_w - 12.0) / 3.0;
+        for (uint8_t pi = 0; pi < 3u; ++pi) {
+            const bool is_active = conv.loaded_ir_name == kConvPresetNames[pi];
+            draw_button(
+                cr,
+                "conv_preset_" + std::to_string(pi),
+                {conv_card.x + pad + pi * (conv_preset_w + 6.0), cy + 80.0, conv_preset_w, 32.0},
+                kConvPresetNames[pi],
+                is_active ? ButtonVisual::SelectedNeutral : ButtonVisual::Secondary,
+                p,
+                [this, pi]() { controller_.post_load_convolver_builtin_preset(pi); });
+        }
+
+        draw_slider(
+            cr,
+            "conv_wet_slider",
+            {conv_card.x + pad, cy + 128.0, conv_inner_w, 38.0},
+            "Wet / Dry mix",
+            std::to_string(conv.wet_pct) + "%",
+            conv.wet_pct,
+            0.0,
+            100.0,
+            p,
+            [this, conv](double val, bool commit) {
+                auto next = conv;
+                next.wet_pct = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
+                if (commit) controller_.post_set_convolver_params(next.enabled, next.wet_pct, next.gain_db_x10);
+                else controller_.stage_convolver(next);
+            });
+
+        char conv_gain_buf[24];
+        std::snprintf(conv_gain_buf, sizeof(conv_gain_buf), "%+.1f dB", static_cast<double>(conv.gain_db_x10) / 10.0);
+        draw_slider(
+            cr,
+            "conv_gain_slider",
+            {conv_card.x + pad, cy + 182.0, conv_inner_w, 38.0},
+            "Output trim",
+            conv_gain_buf,
+            static_cast<double>(conv.gain_db_x10) / 10.0,
+            -12.0,
+            6.0,
+            p,
+            [this, conv](double val, bool commit) {
+                auto next = conv;
+                next.gain_db_x10 = static_cast<int8_t>(std::clamp(std::lround(val * 10.0), -120L, 60L));
+                if (commit) controller_.post_set_convolver_params(next.enabled, next.wet_pct, next.gain_db_x10);
+                else controller_.stage_convolver(next);
+            });
+
+        if (conv_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, conv_prog);
+        }
+        cairo_restore(cr);
+        if (conv_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
+        }
     }
 
-    draw_slider(
-        cr,
-        "conv_wet_slider",
-        {conv_card.x + pad, conv_card.y + 150.0, conv_inner_w, 38.0},
-        "Wet / Dry mix",
-        std::to_string(conv.wet_pct) + "%",
-        conv.wet_pct,
-        0.0,
-        100.0,
-        p,
-        [this, conv](double val, bool commit) {
-            auto next = conv;
-            next.wet_pct = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 100L));
-            if (commit) controller_.post_set_convolver_params(next.enabled, next.wet_pct, next.gain_db_x10);
-            else controller_.stage_convolver(next);
-        });
-
-    char conv_gain_buf[24];
-    std::snprintf(conv_gain_buf, sizeof(conv_gain_buf), "%+.1f dB", static_cast<double>(conv.gain_db_x10) / 10.0);
-    draw_slider(
-        cr,
-        "conv_gain_slider",
-        {conv_card.x + pad, conv_card.y + 204.0, conv_inner_w, 38.0},
-        "Output trim",
-        conv_gain_buf,
-        static_cast<double>(conv.gain_db_x10) / 10.0,
-        -12.0,
-        6.0,
-        p,
-        [this, conv](double val, bool commit) {
-            auto next = conv;
-            next.gain_db_x10 = static_cast<int8_t>(std::clamp(std::lround(val * 10.0), -120L, 60L));
-            if (commit) controller_.post_set_convolver_params(next.enabled, next.wet_pct, next.gain_db_x10);
-            else controller_.stage_convolver(next);
-        });
-
     // --- Right Card: Hardware Peripherals (Touch PB00, Bi-Color LED, IMU, Sleep) ---
-    text_.draw(
-        cr,
-        "Sensors, palm touch & LED",
-        per_card.x + pad,
-        per_card.y + 32.0,
-        {FontRole::SansMedium, 15.5, false, 0.0},
-        p.text_primary);
+    const std::string per_pill = std::string(dsp::led_mode_label(per.led_mode)) +
+        (per.palm_transparency_enabled ? " · Palm" : "");
+    draw_collapsible_header(
+        cr, "studio_peripherals", {per_card.x, per_card.y, per_card.w, hdr_h},
+        "Sensors, palm touch & LED", per_pill, per_prog, false, p);
 
-    double ppy = per_card.y + 48.0;
-    const double ppw = per_card.w - 2.0 * pad;
-    const double phalf = (ppw - 16.0) * 0.5;
+    if (per_prog > 0.005) {
+        const size_t hit_mark = hit_regions_.size();
+        const size_t slider_mark = slider_zones_.size();
+        cairo_save(cr);
+        cairo_rectangle(cr, per_card.x + 1.0, per_card.y + hdr_h, per_card.w - 2.0, std::max(0.0, per_card.h - hdr_h - 1.0));
+        cairo_clip(cr);
+        if (per_prog < 0.995) {
+            cairo_push_group(cr);
+        }
+
+        double ppy = per_card.y + hdr_h + 12.0;
+        const double ppw = per_card.w - 2.0 * pad;
+        const double phalf = (ppw - 16.0) * 0.5;
 
     draw_toggle_row(
         cr,
@@ -1207,6 +1323,17 @@ void DesktopStudioUi::render_studio_tab(
             if (commit) controller_.post_set_peripherals(next);
             else controller_.stage_peripherals(next);
         });
+
+        if (per_prog < 0.995) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, per_prog);
+        }
+        cairo_restore(cr);
+        if (per_prog < 0.5) {
+            hit_regions_.resize(hit_mark);
+            slider_zones_.resize(slider_mark);
+        }
+    }
 
     cairo_restore(cr);
 }

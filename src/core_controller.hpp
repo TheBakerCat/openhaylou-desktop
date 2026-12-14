@@ -6,6 +6,7 @@
 #pragma once
 
 #include "dsp/peq_studio_model.hpp"
+#include "github_updater.hpp"
 #include "phon/phon.hpp"
 #include "phon/phon_gatt.hpp"
 #include "platform/platform_bridge.hpp"
@@ -34,6 +35,32 @@ struct SavedCustomEqPreset {
     std::array<int8_t, 10> gains_db{};
 };
 
+enum class DeviceLogKind : uint8_t {
+    Crash = 0,
+    Runtime = 1,
+};
+
+struct DeviceLogEntry {
+    uint64_t id = 0;
+    DeviceLogKind kind = DeviceLogKind::Runtime;
+    int64_t captured_epoch_ms = 0;
+    std::string captured_at;
+    uint32_t uptime_ms = 0;
+    uint32_t sort_order = 0;
+    uint8_t bank = 0;
+    bool crc_valid = false;
+    std::string summary;
+    std::string full_text;
+};
+
+struct DesktopSettings {
+    std::string dismissed_crash_fingerprint;
+    UpdateCheckInterval update_check_interval = UpdateCheckInterval::Daily;
+    int64_t last_update_check_epoch_s = 0;
+    std::string skipped_app_tag;
+    std::string skipped_fw_tag;
+};
+
 // Immutable UI state snapshot published atomically to the UI render thread.
 // UI rendering reads `std::shared_ptr<const UiSnapshot>` without blocking on any I/O or worker lock.
 struct UiSnapshot {
@@ -57,6 +84,8 @@ struct UiSnapshot {
     uint16_t phon_battery_mv = 0;
     uint8_t phon_codec = 0;
     uint32_t phon_sample_rate_hz = 0;
+    bool phon_has_build_info = false;
+    phon::PhonBuildInfo phon_build_info{};
     bool phon_vbus_present = false;
     bool phon_full_latched = false;
     uint8_t phon_auracast_state = 0;
@@ -80,6 +109,20 @@ struct UiSnapshot {
     phon::PhonPairingProtoConfig pairing_proto{};
     phon::PhonFindMyState find_my_state{};
     dsp::CrashDumpNotice crash_dump{};
+    std::vector<DeviceLogEntry> device_logs;
+    bool device_logs_loading = false;
+    std::string device_logs_error;
+    std::string last_logs_exported_path;
+
+    UpdateCheckInterval update_check_interval = UpdateCheckInterval::Daily;
+    bool update_check_in_progress = false;
+    bool update_banner_dismissed = false;
+    bool update_downloading_fw = false;
+    int64_t last_update_check_epoch_s = 0;
+    std::string skipped_app_tag;
+    std::string skipped_fw_tag;
+    UpdateCheckSummary update_summary{};
+
     dsp::ConnectionSyncStatus sync_status = dsp::ConnectionSyncStatus::Demo;
     std::vector<SavedCustomEqPreset> saved_custom_eq_presets;
 
@@ -112,7 +155,14 @@ public:
     [[nodiscard]] platform::FontPaths font_candidates() const;
 
     // Starts initial device & system audio discovery asynchronously on the worker queue.
-    void start(phon::ModelId initial_demo_model = phon::ModelId::S40);
+    static constexpr std::optional<phon::ModelId> default_initial_demo_model() noexcept {
+#if OPENHAYLOU_ENABLE_DEMO_MODELS
+        return phon::ModelId::S40;
+#else
+        return std::nullopt;
+#endif
+    }
+    void start(std::optional<phon::ModelId> initial_demo_model = default_initial_demo_model());
 
     // Waits until all queued async tasks and coalesced EQ updates have completed (for headless smoke & tests).
     bool wait_idle(uint32_t timeout_ms = 15000);
@@ -214,12 +264,32 @@ public:
     void post_set_phon_find_my_beacon_key(phon::PhonFindMyNetwork network, std::vector<uint8_t> key_or_empty_to_clear);
     void post_generate_find_my_beacon_key(phon::PhonFindMyNetwork network);
 
-    // Silent Crash Dump Recovery (F3)
+    // Silent Crash Dump Recovery (F3) & Phon Maintenance / Diagnostics
     void post_export_crash_dump(std::string output_path = {});
     void post_dismiss_crash_dump();
     void post_inject_demo_crash_dump_for_preview();
+    void post_switch_phon_bank(uint8_t target_bank);
+    void post_reboot_phon_dfu();
+    void post_fetch_device_logs();
+    void post_export_device_logs(std::string output_path = {});
+
+    // GitHub Releases Auto-OTA & Update Settings
+    void set_auto_update_checks_enabled(bool enabled);
+    void post_check_for_updates(bool manual = true);
+    void post_set_update_check_interval(UpdateCheckInterval interval);
+    void post_skip_update_tags(std::string app_tag, std::string fw_tag);
+    void post_dismiss_update_banner();
+    void post_install_github_firmware_update(
+        std::string asset_download_url,
+        std::string sha256sums_url,
+        std::string asset_name);
+    void post_load_phonota_bytes(
+        std::vector<uint8_t> bytes,
+        std::string filename,
+        bool auto_install = false);
 
     void post_cycle_touch_gesture(bool right_side, phon::TouchGestureTrigger trigger);
+    void post_set_touch_sleep_mode(bool enabled);
     void post_set_find_device_ring(bool ring);
     void post_set_wear_detection(bool enabled);
     void post_set_auto_off_minutes(uint16_t minutes);
@@ -269,6 +339,10 @@ private:
     void worker_handle_ble_devices_updated(std::vector<platform::PairedBtDevice> ble_devices);
     void worker_disconnect();
     void worker_inspect_ufw(std::string_view file_path, bool quiet_if_missing = false);
+    void worker_inspect_firmware_bytes(std::vector<uint8_t> bytes, std::string filename, bool quiet_if_missing);
+    void worker_run_github_update_check(bool manual);
+    static DesktopSettings load_desktop_settings_from_disk();
+    static void save_desktop_settings_to_disk(const DesktopSettings& settings);
     static void ensure_default_gestures(phon::DeviceState& st);
 
     struct ActiveRfcommBridge;
@@ -307,6 +381,11 @@ private:
     std::atomic<uint64_t> eq_ack_seq_{0};
     std::atomic<uint64_t> anc_edit_seq_{0};
     std::atomic<uint64_t> audio_mode_edit_seq_{0};
+
+    // Leaf lock #5: protects ONLY `settings_` in-memory copy (out-degree 0)
+    mutable std::mutex settings_mutex_;
+    DesktopSettings settings_{};
+    std::atomic<bool> auto_update_checks_enabled_{true};
 
     // Constant font paths cached at construction before worker starts
     platform::FontPaths cached_fonts_{};

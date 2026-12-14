@@ -184,6 +184,34 @@ void draw_icon(cairo_t* cr, IconId id, double x, double y, double size, const Co
             cairo_stroke(cr);
             break;
         }
+        case IconId::ChevronDown: {
+            cairo_move_to(cr, 4.2, 6.2);
+            cairo_line_to(cr, 8.0, 10.0);
+            cairo_line_to(cr, 11.8, 6.2);
+            cairo_stroke(cr);
+            break;
+        }
+        case IconId::Download: {
+            cairo_move_to(cr, 8.0, 2.8);
+            cairo_line_to(cr, 8.0, 10.2);
+            cairo_move_to(cr, 5.2, 7.6);
+            cairo_line_to(cr, 8.0, 10.4);
+            cairo_line_to(cr, 10.8, 7.6);
+            cairo_move_to(cr, 3.2, 12.8);
+            cairo_line_to(cr, 12.8, 12.8);
+            cairo_stroke(cr);
+            break;
+        }
+        case IconId::Logs: {
+            cairo_move_to(cr, 3.2, 4.2);
+            cairo_line_to(cr, 12.8, 4.2);
+            cairo_move_to(cr, 3.2, 8.0);
+            cairo_line_to(cr, 12.8, 8.0);
+            cairo_move_to(cr, 3.2, 11.8);
+            cairo_line_to(cr, 9.8, 11.8);
+            cairo_stroke(cr);
+            break;
+        }
     }
 
     cairo_restore(cr);
