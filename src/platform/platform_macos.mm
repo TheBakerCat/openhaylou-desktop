@@ -904,6 +904,9 @@ struct MacBleCentralState {
     if (!state) {
         return;
     }
+    if (central.state == CBManagerStateUnknown) {
+        return;
+    }
     const bool poweredOn = (central.state == CBManagerStatePoweredOn);
     bool wantScan = false;
     bool reportState = false;
