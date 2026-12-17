@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 cmake_minimum_required(VERSION 3.20)
-project(openhaylou-desktop VERSION 0.1.2 LANGUAGES C CXX)
+project(openhaylou-desktop VERSION 0.1.3 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
