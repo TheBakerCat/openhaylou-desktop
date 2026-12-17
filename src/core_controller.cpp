@@ -634,6 +634,7 @@ CoreController::CoreController(bool enable_bt_discovery)
     initial->saved_custom_eq_presets = load_custom_eq_presets_from_disk();
     {
         std::lock_guard<std::mutex> lk(settings_mutex_);
+        initial->auto_reconnect_last_device = settings_.auto_reconnect_last_device;
         initial->update_check_interval = settings_.update_check_interval;
         initial->last_update_check_epoch_s = settings_.last_update_check_epoch_s;
         initial->skipped_app_tag = settings_.skipped_app_tag;
@@ -681,6 +682,25 @@ CoreController::CoreController(bool enable_bt_discovery)
                 adjusted.custom_eq.bands.end(),
                 [](const auto& b) { return std::abs(b.gain_db) < 0.01f; });
             snap.device_state = adjusted;
+            if (!snap.using_simulator && snap.firmware_flavor == phon::FirmwareFlavor::OpenHaylou) {
+                switch (adjusted.connection) {
+                    case phon::ConnectionState::Connected:
+                        snap.sync_status = dsp::ConnectionSyncStatus::Connected;
+                        break;
+                    case phon::ConnectionState::Reconnecting:
+                        snap.sync_status = dsp::ConnectionSyncStatus::Reconnecting;
+                        snap.status_message = "Reconnecting...";
+                        snap.status_is_error = false;
+                        break;
+                    case phon::ConnectionState::Connecting:
+                        snap.sync_status = dsp::ConnectionSyncStatus::Connecting;
+                        break;
+                    case phon::ConnectionState::Disconnected:
+                    case phon::ConnectionState::FailedOrClosed:
+                        snap.sync_status = dsp::ConnectionSyncStatus::Disconnected;
+                        break;
+                }
+            }
             if (eq_in_flight) {
                 snap.device_state.custom_eq = prev_custom_eq;
                 snap.device_state.eq_preset = prev_eq_preset;
@@ -703,6 +723,7 @@ CoreController::CoreController(bool enable_bt_discovery)
 CoreController::~CoreController() {
     set_on_snapshot_updated(nullptr);
     if (bridge_) {
+        bridge_->set_on_adapter_state_changed(nullptr);
         bridge_->set_on_ble_devices_updated(nullptr);
         bridge_->stop_ble_scan();
     }
@@ -1204,6 +1225,11 @@ void CoreController::worker_disconnect() {
     cancel_pro_peq_autosave();
     worker_phon_cache_key_.clear();
     worker_phon_target_name_.clear();
+    active_hw_transport_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(adapter_client_mutex_);
+        active_hw_phon_client_.reset();
+    }
     client_.disconnect();
     client_.set_transport(nullptr);
     {
@@ -1211,6 +1237,7 @@ void CoreController::worker_disconnect() {
         active_phon_ota_client_.reset();
     }
     if (phon_client_) {
+        phon_client_->set_snapshot_callback(nullptr);
         phon_client_->disconnect();
         phon_client_.reset();
     }
@@ -1231,9 +1258,14 @@ void CoreController::worker_disconnect() {
         rfcomm_bridge_.reset();
     }
     sim_transport_.reset();
+    worker_using_sim_ = false;
+    worker_paired_idx_.reset();
     worker_firmware_flavor_ = phon::FirmwareFlavor::OpenHaylou;
     worker_phon_caps_.reset();
     worker_phon_caps_fallback_ = false;
+    worker_phon_state_ = phon::PhonDeviceState{};
+    worker_phon_cues_ = phon::PhonCueConfig{};
+    worker_phon_factory_comp_ = true;
     worker_phon_smart_anc_cfg_ = phon::PhonSmartAncConfig{};
     worker_phon_smart_anc_telem_ = phon::PhonSmartAncTelemetry{};
     worker_phon_fit_calib_ = phon::PhonFitCalibResult{};
@@ -1241,11 +1273,54 @@ void CoreController::worker_disconnect() {
     worker_phon_fit_max_boost_db_x10_ = 40;
     worker_auracast_sources_.clear();
     mutate_snapshot([](UiSnapshot& s) {
+        s.device_state = phon::DeviceState{};
+        s.device_state.connection = phon::ConnectionState::Disconnected;
+        s.device_state.bluetooth_name.clear();
+        s.device_state.firmware_version.clear();
+        if (const auto* s40 = phon::DeviceRegistry::find_by_model(phon::ModelId::S40)) {
+            s.device_profile = *s40;
+        } else {
+            s.device_profile = phon::DeviceProfile{};
+        }
+        s.using_simulator = false;
+        s.active_paired_index.reset();
+        s.firmware_flavor = phon::FirmwareFlavor::OpenHaylou;
+        s.phon_capabilities.reset();
+        s.phon_caps_synthesized_fallback = false;
+        s.phon_audio_mode = 0;
+        s.phon_cue_config = phon::PhonCueConfig{};
+        s.phon_factory_comp_enabled = true;
+        s.phon_active_bank = 1;
+        s.phon_battery_mv = 0;
+        s.phon_codec = 0;
+        s.phon_sample_rate_hz = 0;
+        s.phon_has_build_info = false;
+        s.phon_build_info = phon::PhonBuildInfo{};
+        s.phon_vbus_present = false;
+        s.phon_full_latched = false;
+        s.phon_auracast_state = 0;
+        s.phon_broadcast_id = 0;
+        s.auracast_sources.clear();
+        s.auracast_scanning = false;
+        s.phon_smart_anc_config = phon::PhonSmartAncConfig{};
+        s.phon_smart_anc_telemetry = phon::PhonSmartAncTelemetry{};
+        s.phon_fit_calib_result = phon::PhonFitCalibResult{};
+        s.phon_fit_comp_enabled = true;
+        s.phon_fit_max_boost_db_x10 = 40;
+        s.peq_studio = dsp::make_default_peq_studio_state();
+        s.psychoacoustics = dsp::PsychoacousticsState{};
+        s.convolver = dsp::ConvolverState{};
+        s.peripherals = dsp::PeripheralsConfigState{};
+        s.multipoint_state = phon::PhonMultipointState{};
+        s.pairing_proto = phon::PhonPairingProtoConfig{};
+        s.find_my_state = phon::PhonFindMyState{};
         s.device_logs.clear();
         s.device_logs_loading = false;
         s.device_logs_error.clear();
         s.last_logs_exported_path.clear();
         s.crash_dump = dsp::CrashDumpNotice{};
+        s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
+        s.busy = false;
     });
 }
 
@@ -1262,6 +1337,8 @@ void CoreController::worker_connect_demo(phon::ModelId model_id) {
         sim_transport_->set_battery_levels(84, 84, 84, 95);
     }
 
+    client_.set_reconnect_policy(phon::ReconnectPolicy{});
+    client_.set_adapter_available(true);
     client_.set_transport(sim_transport_);
     const auto res = client_.connect(phon::kRedactedMacPlaceholder, model_id, true);
     if (!res.ok()) {
@@ -1322,6 +1399,36 @@ void CoreController::worker_connect_demo_phon() {
     worker_sync_from_phon("Connected to Phon-S40");
 }
 
+void CoreController::worker_record_last_device(
+    const platform::PairedBtDevice& dev,
+    LastDeviceTransport transport) {
+    if (dev.device_token.empty()) {
+        return;
+    }
+    const std::string sanitized_name = platform::sanitize_device_label(
+        dev.display_name,
+        dev.firmware_flavor == phon::FirmwareFlavor::Phon ? "Phon Headset" : "Haylou Headphones");
+
+    std::optional<DesktopSettings> to_save;
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        auto& cur = settings_.last_device;
+        if (cur.last_device_token != dev.device_token ||
+            cur.last_device_name != sanitized_name ||
+            cur.last_device_flavor != dev.firmware_flavor ||
+            cur.last_device_transport != transport) {
+            cur.last_device_token = dev.device_token;
+            cur.last_device_name = sanitized_name;
+            cur.last_device_flavor = dev.firmware_flavor;
+            cur.last_device_transport = transport;
+            to_save = settings_;
+        }
+    }
+    if (to_save.has_value()) {
+        save_desktop_settings_to_disk(*to_save);
+    }
+}
+
 void CoreController::worker_connect_phon_gatt(
     const platform::PairedBtDevice& target,
     std::optional<size_t> paired_idx) {
@@ -1329,6 +1436,17 @@ void CoreController::worker_connect_phon_gatt(
         worker_sync_from_client("Platform Bluetooth bridge unavailable", true);
         return;
     }
+    if (!adapter_available_.load(std::memory_order_acquire)) {
+        mutate_snapshot([](UiSnapshot& s) {
+            s.busy = false;
+            s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
+            s.status_message = "Bluetooth is turned off";
+            s.status_is_error = false;
+        });
+        return;
+    }
+
+    worker_disconnect();
 
     mutate_snapshot([&target](UiSnapshot& s) {
         s.busy = false;
@@ -1338,18 +1456,15 @@ void CoreController::worker_connect_phon_gatt(
         s.status_is_error = false;
     });
 
-    worker_disconnect();
-
     std::string err;
     auto raw_session = bridge_->open_gatt_session(target.device_token, &err);
     if (!raw_session) {
-        auto_connecting_phon_token_.clear();
         worker_using_sim_ = false;
         worker_paired_idx_.reset();
         mutate_snapshot([&target, &err](UiSnapshot& s) {
             s.using_simulator = false;
             s.active_paired_index.reset();
-            s.firmware_flavor = phon::FirmwareFlavor::Phon;
+            s.firmware_flavor = phon::FirmwareFlavor::OpenHaylou;
             s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
             s.busy = false;
             s.status_message = platform::sanitize_device_label(
@@ -1433,10 +1548,21 @@ void CoreController::worker_connect_phon_gatt(
     phon_cb_transport_ = std::move(cb_transport);
     gatt_bridge_ = std::move(gbridge);
     phon_client_ = std::make_shared<phon::PhonGattClient>(phon_cb_transport_);
+    active_hw_transport_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(adapter_client_mutex_);
+        active_hw_phon_client_ = phon_client_;
+    }
+    bool auto_reconn = true;
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        auto_reconn = settings_.auto_reconnect_last_device;
+    }
     phon::ReconnectPolicy rpol{};
-    rpol.enabled = true;
+    rpol.enabled = auto_reconn && !user_explicit_disconnect_;
     rpol.auto_sync_on_reconnect = true;
     phon_client_->set_reconnect_policy(rpol);
+    phon_client_->set_adapter_available(adapter_available_.load(std::memory_order_acquire));
     phon_client_->set_optimistic_projection(true);
 
     auto weak_gbridge = std::weak_ptr<ActiveGattBridge>(gatt_bridge_);
@@ -1453,22 +1579,23 @@ void CoreController::worker_connect_phon_gatt(
         }
     }, 450);
 
-    if (!phon_client_->connect(target.device_token).ok() ||
+    if (!adapter_available_.load(std::memory_order_acquire) ||
+        !phon_client_->connect(target.device_token).ok() ||
         !phon_client_->hydrate_full_session(3000).ok()) {
+        const bool bt_off = !adapter_available_.load(std::memory_order_acquire);
         worker_disconnect();
-        auto_connecting_phon_token_.clear();
-        worker_using_sim_ = false;
-        worker_paired_idx_.reset();
-        mutate_snapshot([&target](UiSnapshot& s) {
+        mutate_snapshot([&target, bt_off](UiSnapshot& s) {
             s.using_simulator = false;
             s.active_paired_index.reset();
-            s.firmware_flavor = phon::FirmwareFlavor::Phon;
+            s.firmware_flavor = phon::FirmwareFlavor::OpenHaylou;
             s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
             s.busy = false;
-            s.status_message = platform::sanitize_device_label(
-                "Timed out syncing with " + target.display_name + ". Try connecting again",
-                "Timed out syncing with Phon headset");
-            s.status_is_error = true;
+            s.status_message = bt_off
+                ? std::string("Bluetooth is turned off")
+                : platform::sanitize_device_label(
+                    "Timed out syncing with " + target.display_name + ". Try connecting again",
+                    "Timed out syncing with Phon headset");
+            s.status_is_error = !bt_off;
         });
         return;
     }
@@ -1514,50 +1641,185 @@ void CoreController::worker_connect_phon_gatt(
     worker_using_sim_ = false;
     worker_paired_idx_ = paired_idx;
     worker_phon_target_name_ = target.display_name;
+    worker_record_last_device(target, LastDeviceTransport::BleGatt);
     worker_sync_from_phon("Connected to " + target.display_name);
 }
 
-void CoreController::worker_handle_ble_devices_updated(std::vector<platform::PairedBtDevice> ble_devices) {
-    if (ble_devices.empty()) {
+void CoreController::worker_try_auto_reconnect(const std::vector<platform::PairedBtDevice>& devices) {
+    if (!bridge_ || !adapter_available_.load(std::memory_order_acquire) || user_explicit_disconnect_) {
         return;
     }
-    std::vector<platform::PairedBtDevice> merged = bridge_
-        ? bridge_->list_paired_bluetooth_devices()
-        : ble_devices;
+
+    bool auto_reconnect = true;
+    LastDeviceRecord last_dev{};
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        auto_reconnect = settings_.auto_reconnect_last_device;
+        last_dev = settings_.last_device;
+    }
+    if (!auto_reconnect) {
+        return;
+    }
+
+    const bool no_active_hw_session = worker_using_sim_ || (!phon_client_ && !client_.is_connected());
+    if (!no_active_hw_session) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto kRetryCooldown = std::chrono::seconds(15);
+
+    if (!auto_attempted_classic_token_.empty()) {
+        auto it = std::find_if(devices.begin(), devices.end(), [&](const platform::PairedBtDevice& d) {
+            return d.device_token == auto_attempted_classic_token_;
+        });
+        if (it == devices.end() || !it->is_connected) {
+            auto_attempted_classic_token_.clear();
+        }
+    }
+
+    if (!last_dev.last_device_token.empty()) {
+        for (size_t i = 0; i < devices.size(); ++i) {
+            const auto& dev = devices[i];
+            if (dev.device_token != last_dev.last_device_token) {
+                continue;
+            }
+            if (dev.firmware_flavor == phon::FirmwareFlavor::Phon) {
+                const bool connectable = !dev.phon_beacon.has_value() || dev.phon_beacon->is_connectable_ready();
+                if (!connectable) {
+                    continue;
+                }
+                if (auto_connecting_phon_token_ == dev.device_token &&
+                    (now - last_auto_connect_attempt_tp_) < kRetryCooldown) {
+                    return;
+                }
+                auto_connecting_phon_token_ = dev.device_token;
+                last_auto_connect_attempt_tp_ = now;
+                worker_connect_phon_gatt(dev, i);
+                return;
+            }
+            const bool is_ble_stock =
+                (last_dev.last_device_transport == LastDeviceTransport::BleGatt) ||
+                (dev.device_token.rfind("mac_ble_", 0) == 0);
+            if (!dev.is_connected && !is_ble_stock) {
+                return;
+            }
+            if (auto_attempted_classic_token_ == dev.device_token &&
+                (now - last_auto_connect_attempt_tp_) < kRetryCooldown) {
+                return;
+            }
+            auto_attempted_classic_token_ = dev.device_token;
+            last_auto_connect_attempt_tp_ = now;
+            worker_connect_paired(i);
+            return;
+        }
+        return;
+    }
 
     std::optional<size_t> phon_idx;
-    for (size_t i = 0; i < merged.size(); ++i) {
-        if (merged[i].firmware_flavor == phon::FirmwareFlavor::Phon &&
-            (!merged[i].phon_beacon.has_value() || merged[i].phon_beacon->is_connectable_ready())) {
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (devices[i].firmware_flavor == phon::FirmwareFlavor::Phon &&
+            (!devices[i].phon_beacon.has_value() || devices[i].phon_beacon->is_connectable_ready())) {
             phon_idx = i;
             break;
         }
     }
 
-    mutate_snapshot([&](UiSnapshot& s) {
-        s.paired_devices = merged;
-    });
-
     const bool has_connected_stock_haylou = std::any_of(
-        merged.begin(),
-        merged.end(),
+        devices.begin(),
+        devices.end(),
         [](const platform::PairedBtDevice& d) {
             return d.firmware_flavor == phon::FirmwareFlavor::OpenHaylou &&
                    d.is_connected &&
                    d.is_haylou_candidate;
         });
 
-    const bool no_active_hw_session = worker_using_sim_ || (!phon_client_ && !client_.is_connected());
-    if (phon_idx.has_value() &&
-        !user_explicit_disconnect_ &&
-        no_active_hw_session &&
-        !has_connected_stock_haylou) {
-        const auto& dev = merged[*phon_idx];
-        if (auto_connecting_phon_token_ != dev.device_token) {
+    if (phon_idx.has_value() && !has_connected_stock_haylou) {
+        const auto& dev = devices[*phon_idx];
+        if (auto_connecting_phon_token_ != dev.device_token ||
+            (now - last_auto_connect_attempt_tp_) >= kRetryCooldown) {
             auto_connecting_phon_token_ = dev.device_token;
+            last_auto_connect_attempt_tp_ = now;
             worker_connect_phon_gatt(dev, phon_idx);
         }
     }
+}
+
+void CoreController::worker_handle_ble_devices_updated(std::vector<platform::PairedBtDevice> ble_devices) {
+    std::vector<platform::PairedBtDevice> merged = bridge_
+        ? bridge_->list_paired_bluetooth_devices()
+        : std::move(ble_devices);
+
+    mutate_snapshot([&](UiSnapshot& s) {
+        s.paired_devices = merged;
+    });
+
+    worker_try_auto_reconnect(merged);
+}
+
+void CoreController::on_platform_adapter_state_changed(bool available) {
+    adapter_available_.store(available, std::memory_order_release);
+    if (!available) {
+        if (active_hw_transport_.load(std::memory_order_acquire)) {
+            client_.set_adapter_available(false);
+            std::shared_ptr<phon::PhonGattClient> phon;
+            {
+                std::lock_guard<std::mutex> lk(adapter_client_mutex_);
+                phon = active_hw_phon_client_;
+            }
+            if (phon) {
+                phon->set_adapter_available(false);
+            }
+        }
+    } else {
+        client_.set_adapter_available(true);
+    }
+    enqueue_task([this, available]() {
+        worker_handle_adapter_state_changed(available);
+    });
+}
+
+void CoreController::worker_handle_adapter_state_changed(bool available) {
+    if (!available) {
+        auto_connecting_phon_token_.clear();
+        auto_attempted_classic_token_.clear();
+        if (!worker_using_sim_) {
+            worker_disconnect();
+            mutate_snapshot([](UiSnapshot& s) {
+                s.paired_devices.clear();
+                s.status_message = "Bluetooth is turned off";
+                s.status_is_error = false;
+            });
+        } else {
+            mutate_snapshot([](UiSnapshot& s) {
+                s.paired_devices.clear();
+            });
+        }
+        return;
+    }
+
+    if (phon_client_) {
+        phon_client_->set_adapter_available(true);
+    }
+    if (!bridge_) {
+        return;
+    }
+    bridge_->start_ble_scan();
+    auto ha = bridge_->query_host_audio_telemetry();
+    auto devs = bridge_->list_paired_bluetooth_devices();
+    auto catalog = build_visible_catalog();
+    mutate_snapshot([&](UiSnapshot& s) {
+        s.host_audio = std::move(ha);
+        s.paired_devices = devs;
+        s.catalog_profiles = std::move(catalog);
+        if (!worker_using_sim_ && !phon_client_ && !client_.is_connected()) {
+            s.status_message = "Bluetooth is on";
+            s.status_is_error = false;
+        }
+    });
+    auto_connecting_phon_token_.clear();
+    auto_attempted_classic_token_.clear();
+    worker_try_auto_reconnect(devs);
 }
 
 void CoreController::worker_connect_paired(size_t index) {
@@ -1571,13 +1833,25 @@ void CoreController::worker_connect_paired(size_t index) {
         worker_sync_from_client("Select a paired Bluetooth device from the list", true);
         return;
     }
+    if (!adapter_available_.load(std::memory_order_acquire)) {
+        mutate_snapshot([](UiSnapshot& s) {
+            s.busy = false;
+            s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
+            s.status_message = "Bluetooth is turned off";
+            s.status_is_error = false;
+        });
+        return;
+    }
     if (paired_copy[index].firmware_flavor == phon::FirmwareFlavor::Phon) {
         worker_connect_phon_gatt(paired_copy[index], index);
         return;
     }
 
+    worker_disconnect();
+
     mutate_snapshot([](UiSnapshot& s) {
         s.busy = true;
+        s.sync_status = dsp::ConnectionSyncStatus::Connecting;
         s.status_message = "Connecting...";
         s.status_is_error = false;
     });
@@ -1588,8 +1862,6 @@ void CoreController::worker_connect_paired(size_t index) {
             self->mutate_snapshot([](UiSnapshot& s) { s.busy = false; });
         }
     } busy_guard{this};
-
-    worker_disconnect();
 
     const auto& target = paired_copy[index];
     auto bridge_ctx = std::make_shared<ActiveRfcommBridge>();
@@ -1792,28 +2064,46 @@ void CoreController::worker_connect_paired(size_t index) {
 
     auto cb_transport = std::make_shared<phon::CallbackTransport>(std::move(hooks));
     bridge_ctx->callback_transport = cb_transport;
+    active_hw_transport_.store(true, std::memory_order_release);
+    bool auto_reconn = true;
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        auto_reconn = settings_.auto_reconnect_last_device;
+    }
+    phon::ReconnectPolicy rpol{};
+    rpol.enabled = auto_reconn && !user_explicit_disconnect_;
+    rpol.initial_delay_ms = 350;
+    rpol.max_delay_ms = 5000;
+    rpol.max_attempts = 5;
+    rpol.auto_sync_on_reconnect = true;
+    client_.set_reconnect_policy(rpol);
+    client_.set_adapter_available(adapter_available_.load(std::memory_order_acquire));
     client_.set_transport(cb_transport);
 
     const auto* identified = phon::DeviceRegistry::identify_device(std::nullopt, target.display_name);
     const phon::ModelId model_hint = identified ? identified->model_id : target.model_hint;
 
     const auto res = client_.connect(phon::kRedactedMacPlaceholder, model_hint, true);
-    if (!res.ok()) {
+    if (!res.ok() || !adapter_available_.load(std::memory_order_acquire)) {
+        const bool bt_off = !adapter_available_.load(std::memory_order_acquire);
+        active_hw_transport_.store(false, std::memory_order_release);
         client_.set_transport(nullptr);
         bridge_ctx->shutdown();
         bridge_ctx->callback_transport.reset();
         worker_using_sim_ = false;
         worker_paired_idx_.reset();
-        mutate_snapshot([&target](UiSnapshot& s) {
+        mutate_snapshot([&target, bt_off](UiSnapshot& s) {
             s.using_simulator = false;
             s.active_paired_index.reset();
             s.firmware_flavor = phon::FirmwareFlavor::OpenHaylou;
             s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
             s.busy = false;
-            s.status_message = platform::sanitize_device_label(
-                "Could not connect to " + target.display_name + ". Check that the headphones are powered on and connected",
-                "Could not connect to headphones");
-            s.status_is_error = true;
+            s.status_message = bt_off
+                ? std::string("Bluetooth is turned off")
+                : platform::sanitize_device_label(
+                    "Could not connect to " + target.display_name + ". Check that the headphones are powered on and connected",
+                    "Could not connect to headphones");
+            s.status_is_error = !bt_off;
         });
         return;
     }
@@ -1821,6 +2111,10 @@ void CoreController::worker_connect_paired(size_t index) {
     rfcomm_bridge_ = std::move(bridge_ctx);
     worker_using_sim_ = false;
     worker_paired_idx_ = index;
+    const LastDeviceTransport tr = (target.device_token.rfind("mac_ble_", 0) == 0)
+        ? LastDeviceTransport::BleGatt
+        : LastDeviceTransport::ClassicRfcomm;
+    worker_record_last_device(target, tr);
     worker_sync_from_client("Connected to " + target.display_name);
 }
 
@@ -1944,6 +2238,9 @@ void CoreController::worker_inspect_firmware_bytes(
 
 void CoreController::start(std::optional<phon::ModelId> initial_demo_model) {
     if (bridge_) {
+        bridge_->set_on_adapter_state_changed([this](bool available) {
+            on_platform_adapter_state_changed(available);
+        });
         bridge_->set_on_ble_devices_updated([this](std::vector<platform::PairedBtDevice> devs) {
             enqueue_task([this, d = std::move(devs)]() mutable {
                 worker_handle_ble_devices_updated(std::move(d));
@@ -1997,8 +2294,11 @@ void CoreController::start(std::optional<phon::ModelId> initial_demo_model) {
 
         if (bridge_) {
             auto devs = bridge_->list_paired_bluetooth_devices();
+            mutate_snapshot([&](UiSnapshot& s) {
+                s.paired_devices = devs;
+            });
             if (!devs.empty()) {
-                worker_handle_ble_devices_updated(std::move(devs));
+                worker_try_auto_reconnect(devs);
             }
         }
 
@@ -2021,11 +2321,14 @@ void CoreController::post_refresh_system() {
         auto catalog = build_visible_catalog();
         mutate_snapshot([&](UiSnapshot& s) {
             s.host_audio = std::move(ha);
-            s.paired_devices = std::move(devs);
+            s.paired_devices = devs;
             s.catalog_profiles = std::move(catalog);
             s.status_message = "Audio and Bluetooth list refreshed";
             s.status_is_error = false;
         });
+        auto_attempted_classic_token_.clear();
+        auto_connecting_phon_token_.clear();
+        worker_try_auto_reconnect(devs);
     });
 }
 
@@ -2043,6 +2346,8 @@ void CoreController::post_connect_demo_phon() {
 
 void CoreController::post_connect_paired_bluetooth(size_t index) {
     enqueue_task([this, index]() {
+        auto_attempted_classic_token_.clear();
+        auto_connecting_phon_token_.clear();
         worker_connect_paired(index);
     });
 }
@@ -2051,21 +2356,53 @@ void CoreController::post_disconnect() {
     enqueue_task([this]() {
         user_explicit_disconnect_ = true;
         auto_connecting_phon_token_.clear();
+        auto_attempted_classic_token_.clear();
         worker_disconnect();
         mutate_snapshot([](UiSnapshot& s) {
-            s.device_state.connection = phon::ConnectionState::Disconnected;
-            s.firmware_flavor = phon::FirmwareFlavor::OpenHaylou;
-            s.phon_capabilities.reset();
-            s.phon_has_build_info = false;
-            s.phon_build_info = phon::PhonBuildInfo{};
-            s.device_logs.clear();
-            s.device_logs_loading = false;
-            s.device_logs_error.clear();
-            s.last_logs_exported_path.clear();
-            s.crash_dump = dsp::CrashDumpNotice{};
             s.status_message = "Disconnected";
             s.status_is_error = false;
         });
+    });
+}
+
+void CoreController::post_set_auto_reconnect_last_device(bool enabled) {
+    DesktopSettings copy{};
+    {
+        std::lock_guard<std::mutex> lk(settings_mutex_);
+        settings_.auto_reconnect_last_device = enabled;
+        copy = settings_;
+    }
+    mutate_snapshot([enabled](UiSnapshot& s) {
+        s.auto_reconnect_last_device = enabled;
+        s.status_message = enabled ? "Auto-reconnect enabled" : "Auto-reconnect disabled";
+        s.status_is_error = false;
+    });
+    enqueue_task([this, enabled, copy = std::move(copy)]() {
+        save_desktop_settings_to_disk(copy);
+        if (active_hw_transport_.load(std::memory_order_acquire)) {
+            if (worker_firmware_flavor_ == phon::FirmwareFlavor::Phon && phon_client_) {
+                auto pol = phon_client_->reconnect_policy();
+                pol.enabled = enabled && !user_explicit_disconnect_;
+                phon_client_->set_reconnect_policy(pol);
+            } else if (!worker_using_sim_) {
+                auto pol = client_.reconnect_policy();
+                pol.enabled = enabled && !user_explicit_disconnect_;
+                client_.set_reconnect_policy(pol);
+            }
+        }
+        if (enabled && !user_explicit_disconnect_ &&
+            adapter_available_.load(std::memory_order_acquire) && bridge_) {
+            const bool no_active_hw_session = worker_using_sim_ || (!phon_client_ && !client_.is_connected());
+            if (no_active_hw_session) {
+                auto devs = bridge_->list_paired_bluetooth_devices();
+                mutate_snapshot([&](UiSnapshot& s) {
+                    s.paired_devices = devs;
+                });
+                auto_attempted_classic_token_.clear();
+                auto_connecting_phon_token_.clear();
+                worker_try_auto_reconnect(devs);
+            }
+        }
     });
 }
 
@@ -3169,6 +3506,7 @@ void CoreController::post_execute_ota() {
                     s.status_message = ota_res.error.message.empty()
                         ? "Firmware update could not complete"
                         : ota_res.error.message;
+                    s.ota_progress.message = s.status_message;
                     s.status_is_error = true;
                 });
                 return;
@@ -3254,7 +3592,12 @@ void CoreController::post_execute_ota() {
                         friendly_err = "Update transfer interrupted. Keep headphones nearby and try again";
                         break;
                     case phon::ErrorCode::OtaVerificationFailed:
-                        friendly_err = "Headphones rejected the transferred package. Re-select the firmware file";
+                        if ((res.error.device_status == 0x8Eu || lower_msg.find("0x8e") != std::string::npos) &&
+                            !res.error.message.empty()) {
+                            friendly_err = res.error.message;
+                        } else {
+                            friendly_err = "Headphones rejected the transferred package. Re-select the firmware file";
+                        }
                         break;
                     case phon::ErrorCode::UfwInvalid:
                         friendly_err = "Selected firmware package is not valid for this model";
@@ -3268,9 +3611,11 @@ void CoreController::post_execute_ota() {
                 }
             }
 
-            mutate_snapshot([user_cancelled, any_cancelled, &friendly_err](UiSnapshot& s) {
+            mutate_snapshot([user_cancelled, any_cancelled, &friendly_err, &res](UiSnapshot& s) {
                 s.busy = false;
                 s.ota_progress.phase = any_cancelled ? phon::OtaPhase::Cancelled : phon::OtaPhase::Failed;
+                s.ota_progress.last_e6_result = res.error.device_status;
+                s.ota_progress.message = friendly_err;
                 s.status_message = friendly_err;
                 s.status_is_error = !user_cancelled;
             });
@@ -3313,6 +3658,10 @@ void CoreController::post_cancel_ota() {
             tp->deliver_state(phon::TransportChannel::JieliRcspSpp, false, "Cancelled");
         }
     }
+}
+
+void CoreController::simulate_adapter_state_for_test(bool available) {
+    on_platform_adapter_state_changed(available);
 }
 
 void CoreController::post_simulate_earcup_event_for_test() {
@@ -3439,6 +3788,39 @@ void CoreController::worker_fetch_wave3_phon_state() {
     }
     phon_client_->set_snapshot_callback([this](const phon::PhonSessionSnapshot& snap) {
         mutate_snapshot([&snap](UiSnapshot& s) {
+            if (!s.using_simulator && s.firmware_flavor == phon::FirmwareFlavor::Phon) {
+                switch (snap.connection) {
+                    case phon::PhonConnectionPhase::Connected:
+                        s.sync_status = dsp::ConnectionSyncStatus::Connected;
+                        s.device_state.connection = phon::ConnectionState::Connected;
+                        break;
+                    case phon::PhonConnectionPhase::Connecting:
+                        s.sync_status = dsp::ConnectionSyncStatus::Connecting;
+                        s.device_state.connection = phon::ConnectionState::Connecting;
+                        break;
+                    case phon::PhonConnectionPhase::Reconnecting:
+                        s.sync_status = dsp::ConnectionSyncStatus::Reconnecting;
+                        s.device_state.connection = phon::ConnectionState::Reconnecting;
+                        break;
+                    case phon::PhonConnectionPhase::Disconnected:
+                        s.sync_status = dsp::ConnectionSyncStatus::Disconnected;
+                        s.device_state.connection = phon::ConnectionState::Disconnected;
+                        if (!snap.has_device_state) {
+                            s.device_state.battery = phon::BatteryTelemetry{};
+                            s.device_state.firmware_version.clear();
+                            s.phon_has_build_info = false;
+                            s.phon_build_info = phon::PhonBuildInfo{};
+                            s.phon_battery_mv = 0;
+                            s.phon_codec = 0;
+                            s.phon_sample_rate_hz = 0;
+                            s.phon_vbus_present = false;
+                            s.phon_full_latched = false;
+                            s.phon_auracast_state = 0;
+                            s.phon_broadcast_id = 0;
+                        }
+                        break;
+                }
+            }
             if (snap.has_device_state) {
                 const auto& ds = snap.device_state;
                 s.device_state.anc_mode = phon_anc_to_openhaylou(ds.anc_mode);
@@ -5342,7 +5724,26 @@ DesktopSettings CoreController::load_desktop_settings_from_disk() {
         }
         const std::string key = trim_copy(std::string_view(line).substr(0, eq));
         const std::string val = trim_copy(std::string_view(line).substr(eq + 1));
-        if (key == "dismissed_crash_fingerprint") {
+        if (key == "auto_reconnect_last_device") {
+            out.auto_reconnect_last_device = (val != "0" && val != "false" && val != "False");
+        } else if (key == "last_device_token") {
+            if (val.find(':') == std::string::npos && val.find('-') == std::string::npos) {
+                out.last_device.last_device_token = val;
+            }
+        } else if (key == "last_device_name") {
+            out.last_device.last_device_name = platform::sanitize_device_label(val, "");
+        } else if (key == "last_device_flavor") {
+            out.last_device.last_device_flavor =
+                (val == "phon") ? phon::FirmwareFlavor::Phon : phon::FirmwareFlavor::OpenHaylou;
+        } else if (key == "last_device_transport") {
+            if (val == "ble_gatt") {
+                out.last_device.last_device_transport = LastDeviceTransport::BleGatt;
+            } else if (val == "classic_rfcomm") {
+                out.last_device.last_device_transport = LastDeviceTransport::ClassicRfcomm;
+            } else {
+                out.last_device.last_device_transport = LastDeviceTransport::Unknown;
+            }
+        } else if (key == "dismissed_crash_fingerprint") {
             out.dismissed_crash_fingerprint = val;
         } else if (key == "update_check_interval") {
             out.update_check_interval = parse_update_interval_key(val);
@@ -5400,7 +5801,24 @@ void CoreController::save_desktop_settings_to_disk(const DesktopSettings& settin
         std::replace(s.begin(), s.end(), '\r', ' ');
         return s;
     };
-    ofs << "dismissed_crash_fingerprint=" << sanitize_val(settings.dismissed_crash_fingerprint) << "\n"
+    auto transport_key = [](LastDeviceTransport t) -> const char* {
+        switch (t) {
+            case LastDeviceTransport::ClassicRfcomm: return "classic_rfcomm";
+            case LastDeviceTransport::BleGatt:       return "ble_gatt";
+            case LastDeviceTransport::Unknown:       return "unknown";
+        }
+        return "unknown";
+    };
+    const std::string clean_last_name = settings.last_device.last_device_name.empty()
+        ? std::string{}
+        : platform::sanitize_device_label(settings.last_device.last_device_name, "Haylou Headphones");
+    ofs << "auto_reconnect_last_device=" << (settings.auto_reconnect_last_device ? "1" : "0") << "\n"
+        << "last_device_token=" << sanitize_val(settings.last_device.last_device_token) << "\n"
+        << "last_device_name=" << sanitize_val(clean_last_name) << "\n"
+        << "last_device_flavor="
+        << (settings.last_device.last_device_flavor == phon::FirmwareFlavor::Phon ? "phon" : "openhaylou") << "\n"
+        << "last_device_transport=" << transport_key(settings.last_device.last_device_transport) << "\n"
+        << "dismissed_crash_fingerprint=" << sanitize_val(settings.dismissed_crash_fingerprint) << "\n"
         << "update_check_interval=" << update_interval_key(settings.update_check_interval) << "\n"
         << "last_update_check_epoch_s=" << settings.last_update_check_epoch_s << "\n"
         << "skipped_app_tag=" << sanitize_val(settings.skipped_app_tag) << "\n"

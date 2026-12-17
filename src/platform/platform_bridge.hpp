@@ -99,6 +99,7 @@ public:
     virtual void start_ble_scan() {}
     virtual void stop_ble_scan() {}
     virtual void set_on_ble_devices_updated(std::function<void(std::vector<PairedBtDevice>)> cb) { (void)cb; }
+    virtual void set_on_adapter_state_changed(std::function<void(bool available)> cb) { (void)cb; }
 
     virtual std::string platform_summary() const = 0;
 
@@ -141,6 +142,7 @@ std::unique_ptr<IPlatformSystemBridge> create_platform_system_bridge();
 bool verify_async_timeout_safety_self_test();
 
 std::string redact_mac_address(std::string_view raw_mac_or_any);
+std::string make_stable_bt_token(std::string_view prefix, std::string_view raw_address);
 std::string sanitize_device_label(std::string_view raw_label, std::string_view fallback_label = "Audio Output");
 bool looks_like_haylou_device_name(std::string_view name);
 

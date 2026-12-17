@@ -180,9 +180,20 @@ public:
             return result;
         }
 
-        size_t idx = 0;
         do {
-            const std::string token = "win_bt_" + std::to_string(idx++);
+            char addr_buf[24]{};
+            const uint64_t addr64 = dev_info.Address.ullLong;
+            std::snprintf(
+                addr_buf,
+                sizeof(addr_buf),
+                "%02x:%02x:%02x:%02x:%02x:%02x",
+                static_cast<unsigned>((addr64 >> 40) & 0xFFu),
+                static_cast<unsigned>((addr64 >> 32) & 0xFFu),
+                static_cast<unsigned>((addr64 >> 24) & 0xFFu),
+                static_cast<unsigned>((addr64 >> 16) & 0xFFu),
+                static_cast<unsigned>((addr64 >> 8) & 0xFFu),
+                static_cast<unsigned>(addr64 & 0xFFu));
+            const std::string token = make_stable_bt_token("win_bt_", addr_buf);
             token_to_addr_[token] = dev_info.Address.ullLong;
 
             const std::string raw_name = wide_to_utf8(dev_info.szName);

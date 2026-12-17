@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <string>
 
 namespace openhaylou::desktop::platform {
@@ -59,6 +60,38 @@ std::string scrub_inline_mac_patterns(std::string text) {
 
 std::string redact_mac_address(std::string_view /*raw_mac_or_any*/) {
     return "XX:XX:XX:XX:XX:XX";
+}
+
+std::string make_stable_bt_token(std::string_view prefix, std::string_view raw_address) {
+    std::string hex_only;
+    hex_only.reserve(12);
+    for (unsigned char c : raw_address) {
+        if (std::isxdigit(c)) {
+            hex_only.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    std::string normalized;
+    if (hex_only.size() == 12) {
+        normalized.reserve(17);
+        for (size_t i = 0; i < 6; ++i) {
+            if (i > 0) {
+                normalized.push_back(':');
+            }
+            normalized.push_back(hex_only[i * 2]);
+            normalized.push_back(hex_only[i * 2 + 1]);
+        }
+    } else {
+        normalized = to_lower_ascii(raw_address);
+    }
+
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : normalized) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    char hex_buf[17]{};
+    std::snprintf(hex_buf, sizeof(hex_buf), "%016llx", static_cast<unsigned long long>(hash));
+    return std::string(prefix) + hex_buf;
 }
 
 bool looks_like_haylou_device_name(std::string_view name) {

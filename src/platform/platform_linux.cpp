@@ -206,7 +206,6 @@ public:
         }
         std::istringstream iss(out);
         std::string line;
-        size_t idx = 0;
         while (std::getline(iss, line)) {
             // Format: "Device XX:XX:XX:XX:XX:XX Name..."
             if (line.rfind("Device ", 0) != 0 || line.size() < 25) {
@@ -219,7 +218,7 @@ public:
             }
             const std::string raw_name = line.substr(25);
             const std::string clean_name = sanitize_device_label(raw_name, "Bluetooth Headphones");
-            const std::string token = "linux_bt_" + std::to_string(idx++);
+            const std::string token = make_stable_bt_token("linux_bt_", raw_mac);
             token_to_mac_[token] = raw_mac;
 
             const std::string info_out =

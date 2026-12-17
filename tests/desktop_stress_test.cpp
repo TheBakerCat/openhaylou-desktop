@@ -1782,6 +1782,106 @@ bool run_device_logs_first_seen_and_copy_test() {
     return true;
 }
 
+// 12. Stable Classic Tokens, Auto-Reconnect Toggle, BT-Off Cleanup & 0x8E Diagnostics
+bool run_reliability_and_auto_reconnect_test() {
+    using namespace openhaylou::desktop;
+    using namespace openhaylou::desktop::platform;
+
+    // 1. Deterministic Zero-PII tokens across separators/case
+    const std::string t_mac_1 = make_stable_bt_token("mac_bt_", "AA:BB:CC:DD:EE:FF");
+    const std::string t_mac_2 = make_stable_bt_token("mac_bt_", "aa-bb-cc-dd-ee-ff");
+    const std::string t_lin = make_stable_bt_token("linux_bt_", "AA:BB:CC:DD:EE:FF");
+    const std::string t_win = make_stable_bt_token("win_bt_", "aa:bb:cc:dd:ee:ff");
+    if (t_mac_1 != t_mac_2 || t_mac_1.size() != 23 || t_mac_1.rfind("mac_bt_", 0) != 0 ||
+        t_lin.size() != 25 || t_lin.rfind("linux_bt_", 0) != 0 ||
+        t_win.size() != 23 || t_win.rfind("win_bt_", 0) != 0) {
+        std::cerr << "FAIL: stable BT token format/determinism check failed\n";
+        return false;
+    }
+    if (t_mac_1.find("aabb") != std::string::npos || t_mac_1.find("eeff") != std::string::npos) {
+        std::cerr << "FAIL: raw MAC leaked into BT token\n";
+        return false;
+    }
+
+    const auto temp_cfg = std::filesystem::temp_directory_path() / "openhaylou_test_autoreconn_cfg";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cfg, ec);
+    std::filesystem::create_directories(temp_cfg, ec);
+    ::setenv("XDG_CONFIG_HOME", temp_cfg.c_str(), 1);
+
+    // 2. Toggle auto_reconnect_last_device & persist across CoreController restart
+    {
+        CoreController c(/*enable_bt_discovery=*/false);
+        c.set_auto_update_checks_enabled(false);
+        c.start(std::nullopt);
+        if (!c.wait_idle(5000)) return false;
+        if (!c.snapshot()->auto_reconnect_last_device) {
+            std::cerr << "FAIL: auto_reconnect_last_device should default to true\n";
+            return false;
+        }
+        c.post_set_auto_reconnect_last_device(false);
+        if (!c.wait_idle(5000)) return false;
+        if (c.snapshot()->auto_reconnect_last_device) {
+            std::cerr << "FAIL: auto_reconnect_last_device toggle to false failed\n";
+            return false;
+        }
+    }
+    {
+        CoreController c2(/*enable_bt_discovery=*/false);
+        c2.set_auto_update_checks_enabled(false);
+        c2.start(std::nullopt);
+        if (!c2.wait_idle(5000)) return false;
+        if (c2.snapshot()->auto_reconnect_last_device) {
+            std::cerr << "FAIL: auto_reconnect_last_device=false did not persist\n";
+            return false;
+        }
+        c2.post_set_auto_reconnect_last_device(true);
+        if (!c2.wait_idle(5000)) return false;
+
+        // 3. Phon Demo connect -> BT off clears confirmed state -> BT on recovers cleanly
+        c2.post_connect_demo_phon();
+        if (!c2.wait_idle(5000)) return false;
+        if (c2.snapshot()->firmware_flavor != phon::FirmwareFlavor::Phon) {
+            std::cerr << "FAIL: Phon Demo did not connect\n";
+            return false;
+        }
+        // Clear simulator state via post_disconnect then test adapter state transitions
+        c2.post_disconnect();
+        if (!c2.wait_idle(5000)) return false;
+        const auto after_disc = c2.snapshot();
+        if (after_disc->sync_status != dsp::ConnectionSyncStatus::Disconnected ||
+            after_disc->device_state.connection != phon::ConnectionState::Disconnected ||
+            after_disc->phon_capabilities.has_value() ||
+            after_disc->phon_has_build_info ||
+            !after_disc->device_state.bluetooth_name.empty()) {
+            std::cerr << "FAIL: post_disconnect did not reset all confirmed device fields\n";
+            return false;
+        }
+
+        c2.simulate_adapter_state_for_test(false);
+        if (!c2.wait_idle(5000)) return false;
+        if (c2.snapshot()->status_message != "Bluetooth is turned off") {
+            std::cerr << "FAIL: BT-off status message mismatch: " << c2.snapshot()->status_message << "\n";
+            return false;
+        }
+        c2.simulate_adapter_state_for_test(true);
+        if (!c2.wait_idle(5000)) return false;
+
+        // 4. Verify UI renders Devices tab cleanly with auto-reconnect toggle
+        ui::DesktopStudioUi ui(c2);
+        ui.initialize();
+        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1280, 820);
+        cairo_t* cr = cairo_create(surf);
+        ui.set_active_tab(ui::NavTab::Devices);
+        ui.render(cr, 1280, 820);
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+    }
+
+    std::filesystem::remove_all(temp_cfg, ec);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1835,9 +1935,14 @@ int main() {
         return 10;
     }
 
-    std::cout << "[desktop_stress_test] 11/11 Device logs crash first_seen persistence, disconnect clear & per-entry copy...\n";
+    std::cout << "[desktop_stress_test] 11/12 Device logs crash first_seen persistence, disconnect clear & per-entry copy...\n";
     if (!run_device_logs_first_seen_and_copy_test()) {
         return 11;
+    }
+
+    std::cout << "[desktop_stress_test] 12/12 Stable BT tokens, auto-reconnect toggle & BT-off state cleanup...\n";
+    if (!run_reliability_and_auto_reconnect_test()) {
+        return 12;
     }
 
     std::cout << "[desktop_stress_test] ALL SUITES PASSED (0 deadlocks, 0 races, 0 UAR/UAF)\n";

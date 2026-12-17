@@ -60,9 +60,24 @@ struct CrashFirstSeenEntry {
     int64_t first_seen_epoch_s = 0;
 };
 
+enum class LastDeviceTransport : uint8_t {
+    Unknown = 0,
+    ClassicRfcomm = 1,
+    BleGatt = 2,
+};
+
+struct LastDeviceRecord {
+    std::string last_device_token;
+    std::string last_device_name;
+    phon::FirmwareFlavor last_device_flavor = phon::FirmwareFlavor::OpenHaylou;
+    LastDeviceTransport last_device_transport = LastDeviceTransport::Unknown;
+};
+
 struct DesktopSettings {
     static constexpr size_t kMaxCrashFirstSeenEntries = 64;
 
+    bool auto_reconnect_last_device = true;
+    LastDeviceRecord last_device{};
     std::string dismissed_crash_fingerprint;
     UpdateCheckInterval update_check_interval = UpdateCheckInterval::Daily;
     int64_t last_update_check_epoch_s = 0;
@@ -125,6 +140,7 @@ struct UiSnapshot {
     std::string last_logs_exported_path;
 
     UpdateCheckInterval update_check_interval = UpdateCheckInterval::Daily;
+    bool auto_reconnect_last_device = true;
     bool update_check_in_progress = false;
     bool update_banner_dismissed = false;
     bool update_downloading_fw = false;
@@ -183,6 +199,7 @@ public:
     void post_connect_demo_phon();
     void post_connect_paired_bluetooth(size_t index);
     void post_disconnect();
+    void post_set_auto_reconnect_last_device(bool enabled);
 
     // Listening & Noise Control
     void post_set_anc_mode(phon::AncMode mode);
@@ -314,6 +331,7 @@ public:
     // Test-only helper for multi-threaded TSan/ASan notification stress verification (never shown in UI)
     void post_simulate_earcup_event_for_test();
     void post_set_simulated_crash_dump_for_test(std::vector<uint8_t> raw_dump);
+    void simulate_adapter_state_for_test(bool available);
 
     // Pure display helper computing composite 10-band curve gains from an immutable snapshot
     [[nodiscard]] static std::array<double, 10> display_eq_gains_for(const UiSnapshot& snap);
@@ -348,6 +366,10 @@ private:
     void worker_connect_paired(size_t index);
     void worker_connect_phon_gatt(const platform::PairedBtDevice& target, std::optional<size_t> paired_idx);
     void worker_handle_ble_devices_updated(std::vector<platform::PairedBtDevice> ble_devices);
+    void on_platform_adapter_state_changed(bool available);
+    void worker_handle_adapter_state_changed(bool available);
+    void worker_try_auto_reconnect(const std::vector<platform::PairedBtDevice>& devices);
+    void worker_record_last_device(const platform::PairedBtDevice& dev, LastDeviceTransport transport);
     void worker_disconnect();
     void worker_inspect_ufw(std::string_view file_path, bool quiet_if_missing = false);
     void worker_inspect_firmware_bytes(std::vector<uint8_t> bytes, std::string filename, bool quiet_if_missing);
@@ -398,6 +420,12 @@ private:
     DesktopSettings settings_{};
     std::atomic<bool> auto_update_checks_enabled_{true};
 
+    // Leaf lock #6: protects ONLY `active_hw_phon_client_` pointer copy for instant BT-off abort (out-degree 0)
+    mutable std::mutex adapter_client_mutex_;
+    std::shared_ptr<phon::PhonGattClient> active_hw_phon_client_;
+    std::atomic<bool> adapter_available_{true};
+    std::atomic<bool> active_hw_transport_{false};
+
     // Constant font paths cached at construction before worker starts
     platform::FontPaths cached_fonts_{};
 
@@ -431,6 +459,8 @@ private:
     std::string worker_phon_target_name_;
     bool user_explicit_disconnect_ = false;
     std::string auto_connecting_phon_token_;
+    std::string auto_attempted_classic_token_;
+    std::chrono::steady_clock::time_point last_auto_connect_attempt_tp_{};
 
     std::thread worker_thread_;
 };

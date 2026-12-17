@@ -3225,6 +3225,16 @@ void DesktopStudioUi::render_devices_tab(
     }
 
     const Rect host_box{conn_card.x + pad, conn_card.y + conn_card.h - 88.0, conn_card.w - 2.0 * pad, 64.0};
+    const Rect autoreconn_r{conn_card.x + pad - 8.0, host_box.y - 60.0, conn_card.w - 2.0 * pad + 16.0, 52.0};
+    draw_toggle_row(
+        cr, "conn_auto_reconnect",
+        autoreconn_r,
+        "Auto-reconnect last device",
+        "Reconnect automatically when your last headset is nearby or connected",
+        snap.auto_reconnect_last_device, p,
+        [this, cur = snap.auto_reconnect_last_device]() {
+            controller_.post_set_auto_reconnect_last_device(!cur);
+        });
 
     if (snap.firmware_flavor == phon::FirmwareFlavor::Phon &&
         snap.phon_capabilities &&
@@ -3296,7 +3306,7 @@ void DesktopStudioUi::render_devices_tab(
         }
         ry += 34.0;
 
-        const double max_bottom = host_box.y - 10.0;
+        const double max_bottom = autoreconn_r.y - 10.0;
         const double code_reserve = (code_target_bid != 0) ? 42.0 : 0.0;
         const double list_avail_h = std::max(0.0, max_bottom - ry - code_reserve);
 
@@ -3707,7 +3717,7 @@ void DesktopStudioUi::render_update_tab(
         }
 
         const auto& prog = snap.ota_progress;
-        const Rect prog_box{ota_card.x + pad, ota_card.y + 152.0, ota_card.w - 2.0 * pad, 84.0};
+        const Rect prog_box{ota_card.x + pad, ota_card.y + 152.0, ota_card.w - 2.0 * pad, 98.0};
         draw_rounded_rect(cr, prog_box, 12.0);
         set_source(cr, p.bg_page);
         cairo_fill_preserve(cr);
@@ -3731,7 +3741,26 @@ void DesktopStudioUi::render_update_tab(
         cairo_fill(cr);
 
         if (prog.phase == phon::OtaPhase::Failed && !snap.status_message.empty()) {
-            text_.draw(cr, snap.status_message, prog_box.x + 16.0, prog_box.y + 68.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.danger);
+            const TextStyle err_ts{FontRole::SansRegular, 12.5, false, 0.0};
+            const double max_err_w = prog_box.w - 32.0;
+            const std::string& full_err = snap.status_message;
+            if (text_.measure(full_err, err_ts).width <= max_err_w) {
+                text_.draw(cr, full_err, prog_box.x + 16.0, prog_box.y + 68.0, err_ts, p.danger);
+            } else {
+                size_t split = full_err.size() / 2;
+                while (split > 0 && full_err[split] != ' ') {
+                    --split;
+                }
+                if (split == 0) {
+                    split = full_err.size() / 2;
+                }
+                std::string line1 = full_err.substr(0, split);
+                while (!line1.empty() && line1.back() == ' ') line1.pop_back();
+                while (split < full_err.size() && full_err[split] == ' ') ++split;
+                std::string line2 = full_err.substr(split);
+                text_.draw(cr, text_.ellipsize(line1, err_ts, max_err_w), prog_box.x + 16.0, prog_box.y + 66.0, err_ts, p.danger);
+                text_.draw(cr, text_.ellipsize(line2, err_ts, max_err_w), prog_box.x + 16.0, prog_box.y + 84.0, err_ts, p.danger);
+            }
         } else if (prog.phase == phon::OtaPhase::Cancelled) {
             text_.draw(cr, "Update cancelled before installation", prog_box.x + 16.0, prog_box.y + 68.0, {FontRole::SansRegular, 12.5, false, 0.0}, p.text_muted);
         }

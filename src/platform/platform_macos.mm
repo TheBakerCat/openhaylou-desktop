@@ -730,10 +730,12 @@ struct MacBleGattConnection {
 
 struct MacBleCentralState {
     std::mutex mutex;
+    bool adapter_state_initialized = false;
     bool powered_on = false;
     bool scan_requested = false;
     std::unordered_map<std::string, PairedBtDevice> discovered_phon;
     std::function<void(std::vector<PairedBtDevice>)> on_devices_updated;
+    std::function<void(bool)> on_adapter_state_changed;
     std::weak_ptr<MacBleGattConnection> active_conn;
 };
 
@@ -902,16 +904,68 @@ struct MacBleCentralState {
     if (!state) {
         return;
     }
+    const bool poweredOn = (central.state == CBManagerStatePoweredOn);
     bool wantScan = false;
+    bool reportState = false;
+    bool hadDiscovered = false;
+    std::shared_ptr<openhaylou::desktop::platform::detail::MacBleGattConnection> activeConn;
+    std::function<void(bool)> adapterCb;
+    std::function<void(std::vector<openhaylou::desktop::platform::PairedBtDevice>)> devicesCb;
     {
         std::lock_guard<std::mutex> lk(state->mutex);
-        state->powered_on = (central.state == CBManagerStatePoweredOn);
+        const bool changed = !state->adapter_state_initialized || (state->powered_on != poweredOn);
+        state->adapter_state_initialized = true;
+        state->powered_on = poweredOn;
         wantScan = state->scan_requested;
+        if (!poweredOn) {
+            activeConn = state->active_conn.lock();
+            state->active_conn.reset();
+            hadDiscovered = !state->discovered_phon.empty();
+            state->discovered_phon.clear();
+            if (hadDiscovered) {
+                devicesCb = state->on_devices_updated;
+            }
+        }
+        if (changed && state->on_adapter_state_changed) {
+            adapterCb = state->on_adapter_state_changed;
+            reportState = true;
+        }
     }
-    if (central.state == CBManagerStatePoweredOn && wantScan) {
+    if (!poweredOn) {
+        [_peripherals removeAllObjects];
+        if (activeConn) {
+            std::function<void()> closedCb;
+            {
+                std::lock_guard<std::mutex> clk(activeConn->mutex);
+                if (!activeConn->closed) {
+                    activeConn->closed = true;
+                    activeConn->connected = false;
+                    activeConn->ready = false;
+                    activeConn->write_pending = false;
+                    activeConn->timed_out_cmd_writes = 0;
+                    activeConn->read_pending = false;
+                    if (activeConn->error_msg.empty()) {
+                        activeConn->error_msg = "Bluetooth is turned off";
+                    }
+                    closedCb = std::move(activeConn->on_closed);
+                    activeConn->on_notification = nullptr;
+                }
+            }
+            activeConn->cv.notify_all();
+            if (closedCb) {
+                closedCb();
+            }
+        }
+        if (devicesCb) {
+            devicesCb({});
+        }
+    } else if (wantScan) {
         [self refreshConnectedPhon];
         [central scanForPeripheralsWithServices:nil
                                         options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+    }
+    if (reportState && adapterCb) {
+        adapterCb(poweredOn);
     }
 }
 
@@ -1120,9 +1174,32 @@ didDiscoverCharacteristicsForService:(CBService*)service
 didUpdateNotificationStateForCharacteristic:(CBCharacteristic*)characteristic
              error:(NSError*)error {
     (void)characteristic;
-    (void)error;
     auto conn = [self activeConnectionForPeripheral:peripheral];
     if (!conn) {
+        return;
+    }
+    if (error != nil) {
+        std::function<void()> closedCb;
+        {
+            std::lock_guard<std::mutex> lk(conn->mutex);
+            conn->closed = true;
+            conn->connected = false;
+            conn->ready = false;
+            conn->write_pending = false;
+            conn->read_pending = false;
+            const char* desc = error.localizedDescription ? [error.localizedDescription UTF8String] : nullptr;
+            conn->error_msg = (desc && *desc) ? desc : "Failed to enable Phon notifications";
+            closedCb = std::move(conn->on_closed);
+            conn->on_notification = nullptr;
+        }
+        conn->cv.notify_all();
+        if (peripheral && _central) {
+            peripheral.delegate = nil;
+            [_central cancelPeripheralConnection:peripheral];
+        }
+        if (closedCb) {
+            closedCb();
+        }
         return;
     }
     bool becameReady = false;
@@ -1330,9 +1407,10 @@ public:
         dispatch_queue_t q = nullptr;
         {
             std::lock_guard<std::mutex> lk(conn_->mutex);
-            if (conn_->closed) return;
+            const bool already_closed = conn_->closed;
             conn_->closed = true;
             conn_->connected = false;
+            conn_->ready = false;
             conn_->on_notification = nullptr;
             conn_->on_closed = nullptr;
             c = conn_->central;
@@ -1340,6 +1418,9 @@ public:
             q = conn_->queue;
             conn_->peripheral = nil;
             conn_->central = nil;
+            if (already_closed && (!c || !p)) {
+                return;
+            }
         }
         conn_->cv.notify_all();
         if (c && p && q) {
@@ -1365,6 +1446,7 @@ public:
         if (ble_state_) {
             std::lock_guard<std::mutex> lk(ble_state_->mutex);
             ble_state_->on_devices_updated = nullptr;
+            ble_state_->on_adapter_state_changed = nullptr;
         }
         if (bt_worker_) {
             bt_worker_->stop();
@@ -1418,6 +1500,12 @@ public:
         ble_state_->on_devices_updated = std::move(cb);
     }
 
+    void set_on_adapter_state_changed(std::function<void(bool available)> cb) override {
+        if (!ble_state_) return;
+        std::lock_guard<std::mutex> lk(ble_state_->mutex);
+        ble_state_->on_adapter_state_changed = std::move(cb);
+    }
+
     std::string platform_summary() const override {
         return "macOS Audio";
     }
@@ -1452,7 +1540,6 @@ public:
                 if (!paired) {
                     return res;
                 }
-                size_t idx = 0;
                 for (id item in paired) {
                     if (![item isKindOfClass:[IOBluetoothDevice class]]) {
                         continue;
@@ -1484,7 +1571,14 @@ public:
                         continue;
                     }
 
-                    const std::string token = "mac_bt_" + std::to_string(idx++);
+                    char addr_buf[24]{};
+                    std::snprintf(
+                        addr_buf,
+                        sizeof(addr_buf),
+                        "%02x:%02x:%02x:%02x:%02x:%02x",
+                        addr_ptr->data[0], addr_ptr->data[1], addr_ptr->data[2],
+                        addr_ptr->data[3], addr_ptr->data[4], addr_ptr->data[5]);
+                    const std::string token = make_stable_bt_token("mac_bt_", addr_buf);
                     res.addr_map[token] = *addr_ptr;
 
                     const auto* identified = phon::DeviceRegistry::identify_device(std::nullopt, clean_name);
@@ -1540,6 +1634,13 @@ public:
         if (!central || !q || !ble_state_) {
             if (out_error) *out_error = "BLE central unavailable";
             return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ble_state_->mutex);
+            if (ble_state_->adapter_state_initialized && !ble_state_->powered_on) {
+                if (out_error) *out_error = "Bluetooth is turned off";
+                return nullptr;
+            }
         }
 
         auto conn = std::make_shared<detail::MacBleGattConnection>();
