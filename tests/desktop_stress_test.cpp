@@ -1807,7 +1807,11 @@ bool run_reliability_and_auto_reconnect_test() {
     std::error_code ec;
     std::filesystem::remove_all(temp_cfg, ec);
     std::filesystem::create_directories(temp_cfg, ec);
-    ::setenv("XDG_CONFIG_HOME", temp_cfg.c_str(), 1);
+#if defined(_WIN32)
+    _putenv_s("APPDATA", temp_cfg.string().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", temp_cfg.string().c_str(), 1);
+#endif
 
     // 2. Toggle auto_reconnect_last_device & persist across CoreController restart
     {
